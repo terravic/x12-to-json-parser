@@ -87,7 +87,7 @@ The system provides:
 ### 5.1 Python Package API (`x12_parser`)
 - `X12Parser.parse(raw_x12: str) -> dict`: Parses an X12 5010 string into structured JSON.
 - `X12Parser.generate_dashboard(data_or_raw, output_path=None, raw_x12="", title=...) -> str`: Generates a standalone HTML5 dashboard string and optionally writes it to `output_path`.
-- `CCDAParser.parse(xml_or_b64: str, is_base64: bool = False) -> dict`: Extracts structured clinical JSON from HL7 C-CDA XML.
+- `CCDAParser(xml_content: Union[str, bytes]).parse() -> dict`: Extracts structured clinical JSON from raw or Base64-encoded HL7 C-CDA XML.
 
 ### 5.2 Command-Line Interface (`x12_parser/cli.py`)
 - Supports file path or `-` (`stdin`) input, `-o/--output` JSON file writing, `--pretty` formatting, `--summary` ASCII reporting, and `--html/--dashboard` HTML dashboard generation using relative paths.

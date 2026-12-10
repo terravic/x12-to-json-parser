@@ -42,8 +42,8 @@ def main():
         raw_x12 = sys.stdin.read()
         file_label = "EDI Transaction"
     else:
-        if not os.path.exists(args.input_file):
-            print(f"Error: File not found: {args.input_file}", file=sys.stderr)
+        if not os.path.isfile(args.input_file):
+            print(f"Error: Input file not found or is not a regular file: {args.input_file}", file=sys.stderr)
             sys.exit(1)
         with open(args.input_file, "r", encoding="utf-8", errors="replace") as f:
             raw_x12 = f.read()
@@ -78,7 +78,8 @@ def main():
 
     # Summary
     summary = parsed_data.get("summary", {})
-    first_group = (parsed_data.get("functional_groups") or [{}])[0]
+    groups = parsed_data.get("functional_groups") or []
+    first_group = groups[0] if groups else {}
     first_tx = (first_group.get("transaction_sets") or [{}])[0]
     tx_type = first_tx.get("transaction_type", "Unknown")
 
@@ -89,6 +90,16 @@ def main():
     print(f"Total Segments:        {summary.get('total_segments_count')}")
     print(f"Functional Groups:     {summary.get('total_functional_groups_count')}")
     print(f"Transaction Sets:      {summary.get('total_transaction_sets_count')}")
+    if args.summary:
+        print("-" * 65)
+        for g_idx, grp in enumerate(groups, start=1):
+            print(f"Group #{g_idx}: Code={grp.get('functional_identifier_code', '')} Version={grp.get('version', '')}")
+            for tx_idx, tx in enumerate(grp.get("transaction_sets") or [], start=1):
+                print(
+                    f"  Tx #{tx_idx}: Type={tx.get('transaction_type', '')} "
+                    f"Control={tx.get('transaction_set_control_number', '')} "
+                    f"Segments={len(tx.get('segments') or [])}"
+                )
     print("-" * 65)
     print(f"Dashboard HTML:        {output_html}")
     print("=" * 65)

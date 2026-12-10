@@ -3,7 +3,7 @@ X12 270 (Eligibility Inquiry) and 271 (Eligibility Response) Transaction Parsers
 """
 
 from typing import Dict, List, Any, Optional
-from ..engine.segment_parser import ParsedSegment
+from ..engine.segment_parser import ParsedSegment, safe_float
 from ..engine.dictionary import get_code_description
 
 
@@ -158,8 +158,8 @@ class EligibilityParser:
                     "service_type_description": get_code_description("service_type_code", srv_code) or "",
                     "insurance_type_code": f.get("insurance_type_code", ""),
                     "plan_coverage_description": f.get("plan_coverage_description", ""),
-                    "monetary_amount": float(amount) if amount else None,
-                    "percent": float(percent) if percent else None,
+                    "monetary_amount": safe_float(amount, None),
+                    "percent": safe_float(percent, None),
                     "time_period_qualifier": f.get("time_period_qualifier", ""),
                     "in_plan_network_indicator": f.get("in_plan_network_indicator", ""),
                     "authorization_required": f.get("authorization_or_certification_required", ""),

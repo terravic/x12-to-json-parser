@@ -5,7 +5,7 @@ Specifically detects and extracts requested documentation items into a `required
 """
 
 from typing import Dict, List, Any, Optional
-from ..engine.segment_parser import ParsedSegment
+from ..engine.segment_parser import ParsedSegment, safe_float
 from ..engine.dictionary import get_code_description
 
 
@@ -121,7 +121,7 @@ class StatusRequest277Parser:
                         "action_code": action_code,
                         "action_description": get_code_description("action_code", action_code) or "",
                         "status_effective_date": f.get("status_information_effective_date", ""),
-                        "submitted_charges": float(f.get("total_submitted_charges_for_claim", "0") or 0.0),
+                        "submitted_charges": safe_float(f.get("total_submitted_charges_for_claim"), 0.0),
                     }
                     result["required_attachments"].append(attachment_item)
 
@@ -142,22 +142,37 @@ class StatusRequest277Parser:
                 if current_claim is not None:
                     current_claim["paperwork_requests"].append(pwk_entry)
 
-                # Correlate and enrich required_attachments list
-                # If an item exists for current claim, enrich it; otherwise add new entry
+                # Enrich the first unmatched STC entry for this claim; append a new entry for additional PWKs
                 matched = False
+                existing_claim_req: Optional[Dict[str, Any]] = None
                 for req in result["required_attachments"]:
                     if current_claim and req.get("claim_tracking_number") == current_claim.get("claim_tracking_number"):
-                        req.update(pwk_entry)
-                        matched = True
-                        break
+                        if existing_claim_req is None:
+                            existing_claim_req = req
+                        if "attachment_report_type_code" not in req:
+                            req.update(pwk_entry)
+                            matched = True
+                            break
 
                 if not matched:
-                    result["required_attachments"].append({
+                    new_req: Dict[str, Any] = {
                         "claim_tracking_number": current_claim.get("claim_tracking_number", "") if current_claim else "",
                         "payer_claim_control_number": current_claim.get("payer_claim_control_number", "") if current_claim else "",
                         "patient_name": current_subscriber.get("subscriber_name", {}).get("name_last_or_organization", "") if current_subscriber else "",
-                        **pwk_entry
-                    })
+                    }
+                    if existing_claim_req is not None:
+                        for key in (
+                            "status_category_code",
+                            "status_category_description",
+                            "status_code",
+                            "action_code",
+                            "action_description",
+                            "status_effective_date",
+                        ):
+                            if key in existing_claim_req:
+                                new_req[key] = existing_claim_req[key]
+                    new_req.update(pwk_entry)
+                    result["required_attachments"].append(new_req)
 
         return result
 
@@ -170,6 +185,6 @@ class StatusRequest277Parser:
             "status_effective_date": f.get("status_information_effective_date", ""),
             "action_code": action_code,
             "action_description": get_code_description("action_code", action_code) or "",
-            "total_submitted_charges": float(f.get("total_submitted_charges_for_claim", "0") or 0.0),
-            "amount_paid": float(f.get("monetary_amount_paid", "0") or 0.0),
+            "total_submitted_charges": safe_float(f.get("total_submitted_charges_for_claim"), 0.0),
+            "amount_paid": safe_float(f.get("monetary_amount_paid"), 0.0),
         }

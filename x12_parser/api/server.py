@@ -5,22 +5,45 @@ Standard library http.server implementation providing OpenAPI 3.1 endpoints,
 Server-Sent Events (/v1/events), and standalone dashboard serving.
 """
 
+import argparse
 import json
 import os
 import queue
 import sys
 import threading
 import time
-from http.server import ThreadingHTTPServer, HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
-from typing import Any, List
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
+from typing import Any, List, Optional, Sequence
 
 from ..engine.base_parser import X12Parser
 from ..ui.dashboard_generator import compute_dataset_telemetry, generate_html_dashboard
 
 
+MAX_BODY_BYTES = 10 * 1024 * 1024
+
 _SSE_CLIENTS_LOCK = threading.Lock()
-_SSE_CLIENTS: List["queue.Queue[str]"] = []
+_SSE_CLIENTS: List["queue.Queue[Optional[str]]"] = []
+
+
+class X12HTTPServer(ThreadingHTTPServer):
+    """Multi-threaded HTTP server with graceful SSE client teardown on shutdown."""
+
+    daemon_threads = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.sse_shutdown = threading.Event()
+
+    def shutdown(self) -> None:
+        self.sse_shutdown.set()
+        with _SSE_CLIENTS_LOCK:
+            for q in _SSE_CLIENTS:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+        super().shutdown()
 
 
 def broadcast_sse_event(event_name: str, payload: Any) -> None:
@@ -63,7 +86,8 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(res, indent=2).encode("utf-8"))
 
         elif path in ("/v1/events", "/events"):
-            is_once = "once=1" in parsed_url.query
+            query_params = parse_qs(parsed_url.query)
+            is_once = query_params.get("once", [""])[0] == "1"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -71,27 +95,36 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
-            client_queue: "queue.Queue[str]" = queue.Queue(maxsize=32)
+            client_queue: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=32)
             with _SSE_CLIENTS_LOCK:
                 _SSE_CLIENTS.append(client_queue)
 
+            shutdown_evt = getattr(self.server, "sse_shutdown", None)
             try:
                 init_msg = json.dumps({"status": "connected", "service": "X12_Healthcare_Parser"})
                 self.wfile.write(f"event: status\ndata: {init_msg}\n\n".encode("utf-8"))
                 self.wfile.flush()
 
                 # Support non-blocking single-shot check in tests via ?once=1
-                if "once=1" in parsed_url.query:
+                if is_once:
                     return
 
-                while True:
+                last_keepalive = time.monotonic()
+                while not (shutdown_evt and shutdown_evt.is_set()):
                     try:
-                        msg = client_queue.get(timeout=15.0)
+                        msg = client_queue.get(timeout=1.0)
+                        if msg is None:
+                            break
                         self.wfile.write(msg.encode("utf-8"))
                         self.wfile.flush()
                     except queue.Empty:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
+                        if shutdown_evt and shutdown_evt.is_set():
+                            break
+                        now = time.monotonic()
+                        if now - last_keepalive >= 15.0:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            last_keepalive = now
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
@@ -159,22 +192,35 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
         query = parsed_url.query
 
         if path in ("/v1/parse/x12", "/parse", "/dashboard", "/v1/dashboard/generate"):
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length == 0:
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None:
                 self._send_error_json(400, "Empty request body. Please provide raw X12 EDI text.")
+                return
+            try:
+                content_length = int(raw_cl)
+            except ValueError:
+                self._send_error_json(400, "Invalid Content-Length header.")
+                return
+            if content_length <= 0:
+                self._send_error_json(400, "Empty or invalid request body length.")
+                return
+            if content_length > MAX_BODY_BYTES:
+                self._send_error_json(413, f"Request body exceeds maximum allowed size of {MAX_BODY_BYTES} bytes.")
                 return
 
             body_bytes = self.rfile.read(content_length)
-            content_type = self.headers.get("Content-Type", "")
-            accept_header = self.headers.get("Accept", "")
+            content_type = self.headers.get("Content-Type", "").lower()
+            accept_header = self.headers.get("Accept", "").lower()
+            query_params = parse_qs(query)
 
             raw_x12 = ""
             context = ""
             source_path = "api/live_stream.x12"
             requested_format = "json"
-            include_telemetry = "include_telemetry=1" in query
+            include_telemetry = query_params.get("include_telemetry", [""])[0] == "1"
+            query_format = query_params.get("format", [""])[0].lower()
 
-            if "format=html" in query or path in ("/dashboard", "/v1/dashboard/generate"):
+            if query_format == "html" or path in ("/dashboard", "/v1/dashboard/generate"):
                 requested_format = "html"
             elif "text/html" in accept_header and "application/json" not in accept_header:
                 requested_format = "html"
@@ -182,11 +228,19 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
             try:
                 if "application/json" in content_type:
                     payload = json.loads(body_bytes.decode("utf-8"))
-                    raw_x12 = payload.get("raw_x12", "")
-                    context = payload.get("context", "")
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected JSON object request body.")
+                    raw_val = payload.get("raw_x12", "")
+                    if not isinstance(raw_val, str):
+                        raise ValueError("Field 'raw_x12' must be a string.")
+                    raw_x12 = raw_val
+                    ctx_val = payload.get("context", "")
+                    if ctx_val is not None and not isinstance(ctx_val, str):
+                        raise ValueError("Field 'context' must be a string.")
+                    context = ctx_val or ""
                     if payload.get("source_path"):
                         source_path = str(payload.get("source_path"))
-                    if payload.get("format") == "html" or payload.get("dashboard") is True:
+                    if str(payload.get("format", "")).lower() == "html" or payload.get("dashboard") is True:
                         requested_format = "html"
                 else:
                     raw_x12 = body_bytes.decode("utf-8")
@@ -202,6 +256,16 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
                 t0 = time.perf_counter()
                 parsed_result = X12Parser.parse(raw_x12)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                has_x12_structure = bool(
+                    parsed_result.get("interchange_header")
+                    or (parsed_result.get("summary") or {}).get("total_transaction_sets_count", 0) > 0
+                )
+                if not has_x12_structure:
+                    self._send_error_json(
+                        400,
+                        "Invalid X12 payload: no ISA interchange header or ST transaction set found.",
+                    )
+                    return
                 if context:
                     parsed_result["request_context"] = context
 
@@ -241,7 +305,7 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
 
     def _send_error_json(self, code: int, message: str) -> None:
         self._set_headers(code)
-        err = {"error": message, "status_code": code}
+        err = {"error": message, "details": message, "status_code": code}
         self.wfile.write(json.dumps(err, indent=2).encode("utf-8"))
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -249,11 +313,12 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[X12-API] {self.address_string()} - {format % args}\n")
 
 
-def run_server(host: str = "0.0.0.0", port: int = 8000) -> None:
+def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
     """Start the multi-threaded HTTP & SSE API server."""
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {port}.")
     server_address = (host, port)
-    server_cls = ThreadingHTTPServer if hasattr(sys.modules[__name__], "ThreadingHTTPServer") else HTTPServer
-    httpd = server_cls(server_address, X12APIRequestHandler)
+    httpd = X12HTTPServer(server_address, X12APIRequestHandler)
     print("==================================================")
     print(f"X12 Healthcare Parser API & SSE Server at http://{host}:{port}")
     print(f"  - Dashboard UI:    http://{host}:{port}/dashboard")
@@ -265,9 +330,47 @@ def run_server(host: str = "0.0.0.0", port: int = 8000) -> None:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down server...")
+        httpd.shutdown()
         httpd.server_close()
 
 
+def _parse_port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid port number: {value!r}") from exc
+    if not (1 <= port <= 65535):
+        raise argparse.ArgumentTypeError(f"Port must be between 1 and 65535, got {port}")
+    return port
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    """CLI entrypoint for `x12-server` and `python3 -m x12_parser.api.server`."""
+    parser = argparse.ArgumentParser(
+        description="Run the X12 Healthcare Parser HTTP REST & SSE server."
+    )
+    parser.add_argument(
+        "positional_port",
+        nargs="?",
+        type=_parse_port,
+        help="Optional port number (shorthand for --port)",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host interface to bind (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "-p",
+        "--port",
+        type=_parse_port,
+        default=None,
+        help="TCP port to listen on (default: 8000)",
+    )
+    args = parser.parse_args(argv)
+    port = args.port if args.port is not None else (args.positional_port if args.positional_port is not None else 8000)
+    run_server(host=args.host, port=port)
+
+
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
-    run_server(port=port)
+    main()

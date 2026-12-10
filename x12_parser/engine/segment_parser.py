@@ -15,6 +15,16 @@ from .dictionary import (
 )
 
 
+def safe_float(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
+    """Parse an EDI numeric element to float, returning default on empty or invalid values."""
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class ParsedSegment:
     """Represents a fully parsed X12 segment with semantic field names."""
 

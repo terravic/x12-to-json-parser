@@ -17,6 +17,22 @@
         "summary": "Parse raw EDI X12 healthcare transaction text",
         "description": "Accepts raw EDI X12 transaction strings (270, 271, 277, 275, 278, 837, 835) and returns fully structured JSON including hierarchical loops, semantic key mappings, and parsed C-CDA clinical documents.",
         "operationId": "parseX12Transaction",
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["json", "html"] },
+            "description": "Output format ('json' default or 'html' for standalone dashboard)."
+          },
+          {
+            "name": "include_telemetry",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["0", "1"] },
+            "description": "When '1', wraps response with dataset telemetry metadata."
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -44,11 +60,16 @@
         },
         "responses": {
           "200": {
-            "description": "Successfully parsed X12 transaction set into structured JSON",
+            "description": "Successfully parsed X12 transaction set into structured JSON or HTML dashboard",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ParseResponse"
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -60,6 +81,90 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds maximum allowed size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "summary": "Server-Sent Events live parse stream",
+        "description": "Streams real-time parse_update events as text/event-stream.",
+        "operationId": "streamParseEvents",
+        "parameters": [
+          {
+            "name": "once",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["0", "1"] },
+            "description": "When '1', sends initial status event and closes connection."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE event stream",
+            "content": {
+              "text/event-stream": {
+                "schema": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/dashboard": {
+      "get": {
+        "summary": "Serve interactive HTML5 mapping dashboard",
+        "operationId": "getDashboardHtml",
+        "responses": {
+          "200": {
+            "description": "Standalone HTML5 dashboard",
+            "content": {
+              "text/html": {
+                "schema": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/.well-known/ai-plugin.json": {
+      "get": {
+        "summary": "AI plugin manifest",
+        "operationId": "getAiPluginManifest",
+        "responses": {
+          "200": {
+            "description": "AI plugin manifest JSON",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/skill-manifest.json": {
+      "get": {
+        "summary": "Agent skill manifest",
+        "operationId": "getSkillManifest",
+        "responses": {
+          "200": {
+            "description": "Skill manifest JSON",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
               }
             }
           }
@@ -103,6 +208,15 @@
           "context": {
             "type": "string",
             "description": "Optional metadata or context description from user/caller."
+          },
+          "source_path": {
+            "type": "string",
+            "description": "Optional logical filename or source path recorded in telemetry."
+          },
+          "format": {
+            "type": "string",
+            "enum": ["json", "html"],
+            "description": "Optional output format override."
           }
         }
       },
@@ -156,7 +270,8 @@
         "type": "object",
         "properties": {
           "error": { "type": "string" },
-          "details": { "type": "string" }
+          "details": { "type": "string" },
+          "status_code": { "type": "integer" }
         }
       }
     }

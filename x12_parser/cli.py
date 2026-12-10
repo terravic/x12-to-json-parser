@@ -19,7 +19,8 @@ def main():
     parser.add_argument("input_file", nargs="?", help="Path to input X12 EDI raw file (or '-' for stdin)")
     parser.add_argument("-o", "--output", help="Path to write output JSON file (default: stdout)")
     parser.add_argument("--html", "--dashboard", dest="html_output", nargs="?", const="dashboard.html", help="Generate and save interactive HTML visual dashboard for this parsed file (e.g. --html claim_dashboard.html)")
-    parser.add_argument("-p", "--pretty", action="store_true", default=True, help="Pretty print JSON output")
+    parser.add_argument("-p", "--pretty", action="store_true", default=True, help="Pretty print JSON output (default)")
+    parser.add_argument("--compact", dest="pretty", action="store_false", help="Emit compact single-line JSON output")
     parser.add_argument("-s", "--summary", action="store_true", help="Print summary of parsed transaction sets")
     parser.add_argument("-v", "--version", action="version", version="x12-parser 1.0.0")
 
@@ -32,8 +33,8 @@ def main():
             sys.exit(1)
         raw_x12 = sys.stdin.read()
     else:
-        if not os.path.exists(args.input_file):
-            print(f"Error: File not found: {args.input_file}", file=sys.stderr)
+        if not os.path.isfile(args.input_file):
+            print(f"Error: Input file not found or is not a regular file: {args.input_file}", file=sys.stderr)
             sys.exit(1)
         with open(args.input_file, "r", encoding="utf-8", errors="replace") as f:
             raw_x12 = f.read()
@@ -103,6 +104,8 @@ def main():
     json_out = json.dumps(parsed_data, indent=indent, default=str)
 
     if args.output:
+        out_dir = os.path.dirname(os.path.abspath(args.output))
+        os.makedirs(out_dir, exist_ok=True)
         with open(args.output, "w", encoding="utf-8") as f:
             f.write(json_out)
         print(f"Structured JSON output successfully written to: {args.output}")

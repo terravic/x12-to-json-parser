@@ -7,8 +7,10 @@ Supports local filesystem execution, client-side X12/C-CDA parsing, and live HTT
 """
 
 import hashlib
+import html as html_lib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -17,6 +19,15 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 _CACHED_SYSTEM_THEME: Optional[str] = None
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def detect_host_system_theme(refresh: bool = False) -> str:
@@ -29,21 +40,23 @@ def detect_host_system_theme(refresh: bool = False) -> str:
     if _CACHED_SYSTEM_THEME is not None and not refresh:
         return _CACHED_SYSTEM_THEME
 
-    detected = "light"
+    resolved: Optional[str] = None
     try:
         gtk_theme = os.environ.get("GTK_THEME", "")
         color_fgbg = os.environ.get("COLORFGBG", "")
         if gtk_theme:
-            if "dark" in gtk_theme.lower():
-                detected = "dark"
-            elif "light" in gtk_theme.lower():
-                detected = "light"
-        elif color_fgbg and ";" in color_fgbg:
+            low = gtk_theme.lower()
+            if "dark" in low:
+                resolved = "dark"
+            elif "light" in low:
+                resolved = "light"
+
+        if resolved is None and color_fgbg and ";" in color_fgbg:
             bg_code = color_fgbg.rsplit(";", 1)[-1].strip()
-            if bg_code.isdigit() and int(bg_code) < 7:
-                detected = "dark"
-        elif sys.platform.startswith("linux"):
-            found_desktop = False
+            if bg_code.isdigit():
+                resolved = "dark" if int(bg_code) < 7 else "light"
+
+        if resolved is None and sys.platform.startswith("linux"):
             for prop in ("color-scheme", "gtk-theme"):
                 try:
                     res = subprocess.run(
@@ -55,27 +68,50 @@ def detect_host_system_theme(refresh: bool = False) -> str:
                     if res.returncode == 0:
                         out = res.stdout.strip().lower()
                         if "dark" in out:
-                            detected = "dark"
-                            found_desktop = True
+                            resolved = "dark"
                             break
                         if prop == "color-scheme" and ("light" in out or "default" in out):
-                            detected = "light"
-                            found_desktop = True
+                            resolved = "light"
                             break
-                except (FileNotFoundError, subprocess.SubprocessError):
+                except (OSError, subprocess.SubprocessError):
                     pass
 
-            if not found_desktop:
+            if resolved is None:
                 kde_path = os.path.expanduser("~/.config/kdeglobals")
-                if os.path.exists(kde_path):
+                if os.path.isfile(kde_path):
                     with open(kde_path, "r", encoding="utf-8", errors="ignore") as f:
                         for line in f:
                             if line.strip().startswith("ColorScheme=") and "dark" in line.lower():
-                                detected = "dark"
+                                resolved = "dark"
                                 break
+
+        if resolved is None and sys.platform == "darwin":
+            try:
+                res = subprocess.run(
+                    ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                resolved = "dark" if res.returncode == 0 and "dark" in res.stdout.lower() else "light"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        if resolved is None and sys.platform == "win32":
+            try:
+                import winreg  # type: ignore[import-not-found]
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                ) as key:
+                    val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                    resolved = "dark" if val == 0 else "light"
+            except OSError:
+                pass
     except Exception:
         pass
 
+    detected = resolved or "light"
     _CACHED_SYSTEM_THEME = detected
     return detected
 
@@ -226,9 +262,9 @@ def compute_dataset_telemetry(
     if tx_type == "837":
         claims = parsed_tx.get("claims") or []
         for c in claims:
-            clm_amt = float(c.get("total_claim_charge_amount") or 0.0)
+            clm_amt = _safe_float(c.get("total_claim_charge_amount"))
             billed_total += clm_amt
-            line_sum = sum(float(sl.get("charge_amount") or 0.0) for sl in (c.get("service_lines") or []))
+            line_sum = sum(_safe_float(sl.get("charge_amount")) for sl in (c.get("service_lines") or []))
             balanced = abs(clm_amt - line_sum) < 0.01
             validations.append({
                 "rule_id": "HIPAA-837-BAL",
@@ -241,14 +277,14 @@ def compute_dataset_telemetry(
 
     elif tx_type == "835":
         fin = parsed_tx.get("financial_information") or {}
-        paid_total = float(fin.get("total_payment_amount") or 0.0)
+        paid_total = _safe_float(fin.get("total_payment_amount"))
         for c in parsed_tx.get("claims") or []:
-            c_billed = float(c.get("total_claim_charge_amount") or 0.0)
-            c_paid = float(c.get("claim_payment_amount") or 0.0)
-            c_pat = float(c.get("patient_responsibility_amount") or 0.0)
+            c_billed = _safe_float(c.get("total_claim_charge_amount"))
+            c_paid = _safe_float(c.get("claim_payment_amount"))
+            c_pat = _safe_float(c.get("patient_responsibility_amount"))
             billed_total += c_billed
             patient_resp_total += c_pat
-            c_adj = sum(float(a.get("adjustment_amount") or 0.0) for a in (c.get("adjustments") or []))
+            c_adj = sum(_safe_float(a.get("adjustment_amount")) for a in (c.get("adjustments") or []))
             adjustment_total += c_adj
             reconciled = abs(c_billed - (c_paid + c_adj)) < 0.01
             validations.append({
@@ -262,11 +298,14 @@ def compute_dataset_telemetry(
 
     elif tx_type == "277":
         req_att = parsed_tx.get("required_attachments") or []
-        for cs in parsed_tx.get("claim_statuses") or []:
-            pended_exposure += float(cs.get("total_claim_charge_amount") or 0.0)
-        if pended_exposure == 0.0 and req_att:
-            for a in req_att:
-                pended_exposure += float(a.get("claim_charge_amount") or 1500.0)
+        for a in req_att:
+            pended_exposure += _safe_float(a.get("submitted_charges") or a.get("claim_charge_amount"))
+        if pended_exposure == 0.0:
+            for cs in parsed_tx.get("claim_statuses") or []:
+                for stc in cs.get("status_information") or []:
+                    cat = (stc.get("status_composite") or {}).get("category_code", "")
+                    if str(cat).startswith("R") or stc.get("action_code") == "A4":
+                        pended_exposure += _safe_float(stc.get("total_submitted_charges"))
         if req_att:
             a0 = req_att[0]
             validations.append({
@@ -280,6 +319,7 @@ def compute_dataset_telemetry(
 
     elif tx_type == "275":
         clin = parsed_tx.get("attached_clinical_data") or {}
+        clin_ok = bool(clin) and not clin.get("error")
         allergies = clin.get("allergies") or []
         meds = clin.get("medications") or []
         vitals = clin.get("vital_signs") or []
@@ -288,18 +328,26 @@ def compute_dataset_telemetry(
             "scope": "BDS / ClinicalDocument",
             "check": "HL7 C-CDA R2.1 Structured Body Extraction",
             "expected": "Valid XML",
-            "observed": f"{len(meds)} Med, {len(allergies)} Allergy, {len(vitals)} Vitals",
-            "status": "PASS" if clin else "ERROR",
+            "observed": (
+                f"{len(meds)} Med, {len(allergies)} Allergy, {len(vitals)} Vitals"
+                if clin_ok
+                else str(clin.get("error") or "Missing C-CDA payload")
+            ),
+            "status": "PASS" if clin_ok else "ERROR",
         })
         for alg in allergies:
             sev = str(alg.get("severity", "")).lower()
             if "severe" in sev or "anaphylaxis" in str(alg.get("reaction", "")).lower():
+                alg_code = alg.get("code") or alg.get("rxnorm_code") or "Unknown"
+                alg_sub = alg.get("substance") or "Unknown Substance"
+                alg_react = alg.get("reaction") or "Adverse Reaction"
+                alg_sev = alg.get("severity") or "Severe"
                 validations.append({
                     "rule_id": "CLIN-ALG-SEV",
-                    "scope": f"RxNorm {alg.get('rxnorm_code', '70618')}",
-                    "check": f"High-Severity Allergy: {alg.get('substance', 'Penicillin G')}",
+                    "scope": f"RxNorm {alg_code}",
+                    "check": f"High-Severity Allergy: {alg_sub}",
                     "expected": "Screen Contraindication",
-                    "observed": f"{alg.get('reaction', 'Anaphylaxis')} ({alg.get('severity', 'Severe')})",
+                    "observed": f"{alg_react} ({alg_sev})",
                     "status": "ALERT",
                 })
 
@@ -323,15 +371,15 @@ def compute_dataset_telemetry(
             "scope": "Loop 2110C EQ",
             "check": "Service Type Eligibility Inquiry Well-Formed",
             "expected": ">=1 EQ Segment",
-            "observed": f"{max(len(inqs), 1)} Service Inquiry",
-            "status": "PASS",
+            "observed": f"{len(inqs)} Service Inquiry",
+            "status": "PASS" if len(inqs) >= 1 else "WARN",
         })
 
     elif tx_type == "278":
         events = parsed_tx.get("events") or []
         for ev in events:
             for sv in ev.get("services") or []:
-                billed_total += float(sv.get("charge_amount") or 0.0)
+                billed_total += _safe_float(sv.get("charge_amount"))
             revs = ev.get("review_results") or []
             approved = any(r.get("action_code") == "A1" for r in revs)
             auth_num = revs[0].get("review_identification_number", "AUTH") if revs else "PENDING"
@@ -344,13 +392,15 @@ def compute_dataset_telemetry(
                 "status": "PASS" if approved else "WARN",
             })
 
-    overall_status = "PASS"
-    for v in validations:
-        if v["status"] in ("ERROR", "ALERT"):
-            overall_status = v["status"]
-            break
-        if v["status"] == "WARN":
-            overall_status = "WARN"
+    statuses = {v["status"] for v in validations}
+    if "ERROR" in statuses:
+        overall_status = "ERROR"
+    elif "ALERT" in statuses:
+        overall_status = "ALERT"
+    elif "WARN" in statuses:
+        overall_status = "WARN"
+    else:
+        overall_status = "PASS"
 
     return {
         "filename": os.path.basename(source_path),
@@ -1033,7 +1083,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .seg-stream-list {
       overflow-y: auto;
       max-height: 440px;
-      divide-y: 1px solid var(--border);
     }
 
     .seg-item {
@@ -1957,7 +2006,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const meds = clin.medications || [];
         const algs = clin.allergies || [];
         const hasLisinopril = meds.some(m => String(m.rxnorm_code || '') === '314076' || /lisinopril/i.test(m.medication_name || ''));
-        const hasPenicillin = algs.some(a => String(a.rxnorm_code || '') === '70618' || /penicillin/i.test(a.substance || ''));
+        const hasPenicillin = algs.some(a => String(a.code || a.rxnorm_code || '') === '70618' || /penicillin/i.test(a.substance || ''));
         if (hasLisinopril) MOL_STATE.modelKey = 'lisinopril';
         else if (hasPenicillin) MOL_STATE.modelKey = 'penicillin';
         else MOL_STATE.modelKey = 'x12_lattice';
@@ -2235,7 +2284,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (txType === '277') {
         const reqs = tx.required_attachments || [];
         const r0 = reqs[0] || {};
-        const holdAmt = fin.pended_exposure || parseFloat(r0.claim_charge_amount || 0);
+        const holdAmt = fin.pended_exposure || parseFloat(r0.submitted_charges || r0.claim_charge_amount || 0);
         if (holdAmt > 0) {
           return {
             title: `X12 277 Pended Claim Exposure & Hold Status`,
@@ -2253,7 +2302,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (txType === '275') {
         const clin = tx.attached_clinical_data || {};
-        const docId = (clin.document_metadata && clin.document_metadata.document_id) || 'C-CDA R2.1';
+        const docId = formatDocumentId(clin.document_metadata && clin.document_metadata.document_id, 'C-CDA R2.1');
         const notesCount = Object.keys(clin.clinical_notes_and_evaluations || {}).filter(k => Boolean(clin.clinical_notes_and_evaluations[k])).length;
         return {
           title: `X12 275 Embedded HL7 C-CDA R2.1 Clinical Inventory`,
@@ -2868,7 +2917,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const nw = 104, nh = 38;
         const nx = n.x - nw / 2, ny = n.y - nh / 2;
         inner += `
-          <g style="cursor:pointer" onclick="onNodeMapSelect('${n.segId}', '${escapeHtml(n.label)}')">
+          <g style="cursor:pointer" data-seg-id="${escapeHtml(n.segId)}" data-label="${escapeHtml(n.label)}" onclick="onNodeMapSelect(this.getAttribute('data-seg-id'), this.getAttribute('data-label'))">
             <rect x="${nx}" y="${ny}" width="${nw}" height="${nh}" rx="6" fill="${tok.bgSurface}" stroke="${tok.border}" stroke-width="1"/>
             <rect x="${nx}" y="${ny}" width="4" height="${nh}" rx="2" fill="${n.color}"/>
             <circle cx="${nx + 13}" cy="${ny + 13}" r="3.5" fill="${n.color}"/>
@@ -3286,36 +3335,45 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const delimSeg = ((data.delimiters || {}).segment_terminator) || '~';
       const delimElem = ((data.delimiters || {}).element_separator) || '*';
 
+      const parsedSegList = [];
       const parsedSegMap = {};
-      if (data.interchange_header && data.interchange_header.line_number) {
-        parsedSegMap[data.interchange_header.line_number] = data.interchange_header;
-      }
-      if (data.interchange_trailer && data.interchange_trailer.line_number) {
-        parsedSegMap[data.interchange_trailer.line_number] = data.interchange_trailer;
+      if (data.interchange_header && data.interchange_header.segment_id) {
+        parsedSegList.push(data.interchange_header);
+        if (data.interchange_header.line_number) parsedSegMap[data.interchange_header.line_number] = data.interchange_header;
       }
       (data.functional_groups || []).forEach(g => {
-        if (g.functional_group_header && g.functional_group_header.line_number) {
-          parsedSegMap[g.functional_group_header.line_number] = g.functional_group_header;
-        }
-        if (g.functional_group_trailer && g.functional_group_trailer.line_number) {
-          parsedSegMap[g.functional_group_trailer.line_number] = g.functional_group_trailer;
+        if (g.functional_group_header && g.functional_group_header.segment_id) {
+          parsedSegList.push(g.functional_group_header);
+          if (g.functional_group_header.line_number) parsedSegMap[g.functional_group_header.line_number] = g.functional_group_header;
         }
         (g.transaction_sets || []).forEach(tx => {
           (tx.segments || []).forEach(s => {
-            if (s.line_number) parsedSegMap[s.line_number] = s;
+            if (s && s.segment_id) {
+              parsedSegList.push(s);
+              if (s.line_number) parsedSegMap[s.line_number] = s;
+            }
           });
         });
+        if (g.functional_group_trailer && g.functional_group_trailer.segment_id) {
+          parsedSegList.push(g.functional_group_trailer);
+          if (g.functional_group_trailer.line_number) parsedSegMap[g.functional_group_trailer.line_number] = g.functional_group_trailer;
+        }
       });
+      if (data.interchange_trailer && data.interchange_trailer.segment_id) {
+        parsedSegList.push(data.interchange_trailer);
+        if (data.interchange_trailer.line_number) parsedSegMap[data.interchange_trailer.line_number] = data.interchange_trailer;
+      }
 
-      const lines = (rawEdi || '').split(delimSeg).map(l => l.trim()).filter(Boolean);
+      const lines = (rawEdi || '').replace(/^\uFEFF/, '').split(delimSeg).map(l => l.trim()).filter(Boolean);
       lines.forEach((line, idx) => {
         const lineNum = idx + 1;
         const parts = line.split(delimElem);
         const segId = parts[0].trim();
-        const parsedSeg = parsedSegMap[lineNum] || null;
+        const orderedMatch = parsedSegList[idx] && parsedSegList[idx].segment_id === segId ? parsedSegList[idx] : null;
+        const parsedSeg = orderedMatch || parsedSegMap[lineNum] || null;
         ALL_SEGMENTS.push({
           idx,
-          line_number: lineNum,
+          line_number: (parsedSeg && parsedSeg.line_number) || lineNum,
           raw_text: line + delimSeg,
           segment_id: segId,
           elements: parts.slice(1),
@@ -3394,7 +3452,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const displayVal = val ? escapeHtml(String(val).slice(0, 140)) : '<span class="tone-muted">--</span>';
           return `
             <tr>
-              <td class="mono tone-teal" style="font-weight:600">${elemRef}</td>
+              <td class="mono tone-teal" style="font-weight:600">${escapeHtml(elemRef)}</td>
               <td class="mono tone-muted" style="font-size:0.72rem">${escapeHtml(fKey)}</td>
               <td class="mono" style="word-break:break-all">${displayVal}</td>
             </tr>
@@ -3440,8 +3498,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (id === 'NM1' || id === 'N1') {
         const q = seg.elements[0];
         if (q === '85') return { path: 'parsed_transaction.billing_provider', subtree: nonEmptyObj(parsedTx.billing_provider) || nonEmptyObj(parsedTx.provider) || seg.parsed_fields };
-        if (q === 'PR') return { path: 'parsed_transaction.payer', subtree: nonEmptyObj(parsedTx.payer) || nonEmptyObj(parsedTx.information_source) || nonEmptyObj(parsedTx.utilization_management_organization) || findN1SegmentEntity(parsedTx, 'PR') || seg.parsed_fields };
-        if (q === 'PE') return { path: 'parsed_transaction.payee', subtree: nonEmptyObj(parsedTx.payee) || findN1SegmentEntity(parsedTx, 'PE') || seg.parsed_fields };
+        if (q === 'PR') return { path: 'parsed_transaction.payer', subtree: nonEmptyObj(parsedTx.payer) || nonEmptyObj(parsedTx.information_source) || nonEmptyObj(parsedTx.utilization_management_organization) || findN1SegmentEntity('PR') || seg.parsed_fields };
+        if (q === 'PE') return { path: 'parsed_transaction.payee', subtree: nonEmptyObj(parsedTx.payee) || findN1SegmentEntity('PE') || seg.parsed_fields };
         if (q === 'IL') return { path: 'parsed_transaction.subscriber', subtree: nonEmptyObj(parsedTx.subscriber) || nonEmptyObj(parsedTx.subscribers) || seg.parsed_fields };
         if (q === 'QC') return { path: 'parsed_transaction.patient', subtree: nonEmptyObj(parsedTx.patient) || nonEmptyObj(parsedTx.subscriber) || seg.parsed_fields };
         if (q === '41') return { path: 'parsed_transaction.submitter', subtree: nonEmptyObj(parsedTx.submitter) || seg.parsed_fields };
@@ -3449,7 +3507,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (q === '1P' || q === 'FA') return { path: 'parsed_transaction.requester', subtree: nonEmptyObj(parsedTx.requester) || nonEmptyObj(parsedTx.information_receiver) || seg.parsed_fields };
       }
       if (id === 'STC' || id === 'PWK') return { path: 'parsed_transaction.required_attachments', subtree: nonEmptyObj(parsedTx.required_attachments) || seg.parsed_fields };
-      if (id === 'CAT' || id === 'PID') return { path: 'parsed_transaction.attachment_metadata', subtree: nonEmptyObj(parsedTx.attachment_information) || seg.parsed_fields };
+      if (id === 'CAT' || id === 'PID') return { path: 'parsed_transaction.attachment_metadata', subtree: nonEmptyObj(parsedTx.attachment_metadata) || nonEmptyObj(parsedTx.attachment_information) || seg.parsed_fields };
       if (id === 'BDS' || id === 'BIN') return { path: 'parsed_transaction.attached_clinical_data', subtree: nonEmptyObj(parsedTx.attached_clinical_data) || seg.parsed_fields };
       if (id === 'EB') return { path: 'parsed_transaction.subscriber.eligibility_benefits', subtree: (parsedTx.subscriber && nonEmptyObj(parsedTx.subscriber.eligibility_benefits)) || nonEmptyObj(parsedTx.eligibility_benefits) || seg.parsed_fields };
       if (id === 'EQ') return { path: 'parsed_transaction.inquiries', subtree: nonEmptyObj(parsedTx.inquiries) || (parsedTx.subscriber && nonEmptyObj(parsedTx.subscriber.inquiries)) || seg.parsed_fields };
@@ -3619,7 +3677,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="pane-header">
               <div class="pane-title-group">
                 <h2 class="pane-title">Submitted Claim ${escapeHtml(c.claim_id || '')} - Service Lines &amp; Diagnoses (${escapeHtml(fileTag)})</h2>
-                <p class="pane-subtitle">ICD-10 Diagnoses: ${(c.diagnoses || []).map(d => `${d.diagnosis_type || 'DX'}:${d.code}`).join(', ') || 'None'}</p>
+                <p class="pane-subtitle">ICD-10 Diagnoses: ${(c.diagnoses || []).map(d => escapeHtml(`${d.diagnosis_type || 'DX'}:${d.code}`)).join(', ') || 'None'}</p>
               </div>
               <span class="mono tone-teal" style="font-weight:600">$${(parseFloat(c.total_claim_charge_amount) || 0).toFixed(2)}</span>
             </div>
@@ -3648,8 +3706,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <tr>
               <td class="mono">SVC #${idx + 1}</td>
               <td class="mono tone-teal" style="font-weight:600">${escapeHtml((sv.procedure && (sv.procedure.raw || sv.procedure.procedure_code || sv.procedure.code)) || sv.procedure_code || 'SVC')}</td>
-              <td class="mono">$${(parseFloat(sv.charge_amount || sv.line_item_charge_amount) || 0).toFixed(2)}</td>
-              <td class="mono tone-emerald">$${(parseFloat(sv.payment_amount || sv.line_item_provider_payment_amount) || 0).toFixed(2)}</td>
+              <td class="mono">$${(parseFloat(sv.line_charge_amount ?? sv.charge_amount ?? sv.line_item_charge_amount) || 0).toFixed(2)}</td>
+              <td class="mono tone-emerald">$${(parseFloat(sv.line_payment_amount ?? sv.payment_amount ?? sv.line_item_provider_payment_amount) || 0).toFixed(2)}</td>
             </tr>
           `).join('');
           return `
@@ -3801,7 +3859,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="pane-header">
               <div class="pane-title-group">
                 <h2 class="pane-title">Patient Information &amp; Clinical Attachment Manifest - 275 (${escapeHtml(fileTag)})</h2>
-                <p class="pane-subtitle">Attachment Ref: ${escapeHtml((bgnSeg && bgnSeg.elements[1]) || docMeta.document_id || 'CCDA-275')} | Report Description: ${escapeHtml((pidSeg && pidSeg.elements[4]) || docMeta.title || 'HL7 C-CDA R2.1')}</p>
+                <p class="pane-subtitle">Attachment Ref: ${escapeHtml((bgnSeg && bgnSeg.elements[1]) || formatDocumentId(docMeta.document_id, 'CCDA-275'))} | Report Description: ${escapeHtml((pidSeg && pidSeg.elements[4]) || docMeta.title || 'HL7 C-CDA R2.1')}</p>
               </div>
               <span class="status-tag status-pass">${bdsLen.toLocaleString()} XML Octets</span>
             </div>
@@ -3837,7 +3895,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <td style="font-weight:600">Vital Signs Panel</td>
                     <td class="mono">LOINC 8716-3</td>
                     <td class="mono tone-emerald">${(clin.vital_signs || []).length}</td>
-                    <td class="mono">${escapeHtml((clin.vital_signs || []).map(v => `${v.vital_sign || v.measurement}: ${v.value} ${v.unit || ''}`.trim()).join(' | ') || 'None')}</td>
+                    <td class="mono">${escapeHtml((clin.vital_signs || []).map(v => `${v.measurement_name || v.vital_sign || v.measurement || v.loinc_code || v.code || 'Vital'}: ${v.value} ${v.unit || ''}`.trim()).join(' | ') || 'None')}</td>
                   </tr>
                 </tbody>
               </table>
@@ -3851,7 +3909,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="pane-header">
               <div class="pane-title-group">
                 <h2 class="pane-title">Prior Authorization Services Review - 278 (${escapeHtml(fileTag)})</h2>
-                <p class="pane-subtitle">Diagnoses: ${(ev.diagnoses || []).map(d => d.code || d).join(', ') || 'See HI'} | Requested Services: ${(ev.services || []).map(s => (s.procedure && (s.procedure.procedure_code || s.procedure.raw)) || 'SV1').join(', ') || 'Certified'}</p>
+                <p class="pane-subtitle">Diagnoses: ${(ev.diagnoses || []).map(d => escapeHtml((d && d.code) || d)).join(', ') || 'See HI'} | Requested Services: ${(ev.services || []).map(s => escapeHtml((s.procedure && (s.procedure.procedure_code || s.procedure.code || s.procedure.raw)) || 'SV1')).join(', ') || 'Certified'}</p>
               </div>
               <span class="status-tag status-pass">${(ev.review_results || []).length} Review Decision</span>
             </div>
@@ -3921,6 +3979,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const grid = document.getElementById('clinicalSectionsGrid');
 
       // Case 1: Active stream contains an embedded HL7 C-CDA R2.1 XML document (e.g., 275 stream or custom 275 upload)
+      if (clin && clin.error) {
+        document.getElementById('clinicalDocTitle').textContent = `C-CDA Payload Extraction Error - [${txType}] ${meta ? meta.filename : ''}`;
+        document.getElementById('clinicalDocMeta').textContent = `Active Source: ${meta ? meta.source_path : '275 BDS'} (SHA-256 ${meta ? meta.sha256 : ''})`;
+        const tagEl = document.getElementById('clinicalSourceTag');
+        tagEl.className = 'status-tag status-alert';
+        tagEl.textContent = 'C-CDA PARSE ERROR';
+        grid.innerHTML = `<div class="flat-cell" style="grid-column: 1 / -1"><span class="detail-kv-label tone-rose">XML Extraction Error</span><p class="mono" style="font-size:0.78rem">${escapeHtml(clin.error)}</p></div>`;
+        return;
+      }
+
       if (clin && Object.keys(clin).length > 0) {
         const docMeta = clin.document_metadata || {};
         const pt = clin.patient_demographics || {};
@@ -3930,7 +3998,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           `Patient: ${(pt.name && pt.name.full_name) || 'Verified Patient'} | DOB: ${pt.date_of_birth || 'N/A'} | Active Source: ${meta ? meta.source_path : '275 BDS'} (SHA-256 ${meta ? meta.sha256 : ''})`;
         const tagEl = document.getElementById('clinicalSourceTag');
         tagEl.className = 'status-tag status-pass';
-        tagEl.textContent = docMeta.document_id || `275 C-CDA (${meta ? meta.filename : 'XML'})`;
+        tagEl.textContent = formatDocumentId(docMeta.document_id, `275 C-CDA (${meta ? meta.filename : 'XML'})`);
 
         const meds = clin.medications || [];
         const algs = clin.allergies || [];
@@ -3942,7 +4010,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         grid.innerHTML = `
           <div class="flat-cell">
             <span class="detail-kv-label tone-rose">Allergies &amp; Adverse Reactions (LOINC 48765-2)</span>
-            ${algs.map(a => `<div class="mono" style="font-size:0.77rem"><strong>${escapeHtml(a.substance)}</strong>${a.rxnorm_code ? ` [RxNorm ${escapeHtml(a.rxnorm_code)}]` : ''} -> <span class="tone-rose">${escapeHtml(a.reaction || 'Adverse reaction')}${a.severity ? ` (${escapeHtml(a.severity)})` : ''}</span></div>`).join('') || '<span class="tone-muted">No allergies recorded in C-CDA section</span>'}
+            ${algs.map(a => {
+              const algCode = a.code || a.rxnorm_code;
+              return `<div class="mono" style="font-size:0.77rem"><strong>${escapeHtml(a.substance)}</strong>${algCode ? ` [RxNorm ${escapeHtml(algCode)}]` : ''} -> <span class="tone-rose">${escapeHtml(a.reaction || 'Adverse reaction')}${a.severity ? ` (${escapeHtml(a.severity)})` : ''}</span></div>`;
+            }).join('') || '<span class="tone-muted">No allergies recorded in C-CDA section</span>'}
           </div>
           <div class="flat-cell">
             <span class="detail-kv-label tone-indigo">Active Medications (LOINC 10160-0)</span>
@@ -3955,7 +4026,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="flat-cell">
             <span class="detail-kv-label tone-emerald">Vital Signs Panel (LOINC 8716-3)</span>
             <div style="display:flex;flex-wrap:wrap;gap:10px" class="mono">
-              ${vitals.map(v => `<span style="font-size:0.75rem">${escapeHtml(v.vital_sign || v.measurement || v.code)}: <strong>${escapeHtml(v.value)} ${escapeHtml(v.unit || '')}</strong></span>`).join('') || '<span class="tone-muted">No vital signs recorded in C-CDA section</span>'}
+              ${vitals.map(v => `<span style="font-size:0.75rem">${escapeHtml(v.measurement_name || v.vital_sign || v.measurement || v.loinc_code || v.code || 'Vital')}: <strong>${escapeHtml(v.value)} ${escapeHtml(v.unit || '')}</strong></span>`).join('') || '<span class="tone-muted">No vital signs recorded in C-CDA section</span>'}
             </div>
           </div>
           <div class="flat-cell" style="grid-column: 1 / -1">
@@ -4002,13 +4073,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       (tx.claims || []).forEach(c => {
         (c.service_lines || []).forEach(sl => {
           const pCode = (sl.procedure && (sl.procedure.raw || sl.procedure.procedure_code || sl.procedure.code)) || sl.procedure_code || sl.revenue_code || 'Service Line';
-          const amt = parseFloat(sl.charge_amount || sl.line_item_charge_amount || 0);
-          procItems.push(`${pCode} ($${amt.toFixed(2)}, ${sl.unit_count || 1} unit)`);
+          const amt = parseFloat(sl.line_charge_amount ?? sl.charge_amount ?? sl.line_item_charge_amount ?? 0) || 0;
+          const units = sl.unit_count ?? sl.units_paid ?? 1;
+          procItems.push(`${pCode} ($${amt.toFixed(2)}, ${units} unit)`);
         });
       });
       (tx.events || []).forEach(ev => {
         (ev.services || []).forEach(sv => {
-          const pCode = (sv.procedure && (sv.procedure.raw || sv.procedure.procedure_code)) || 'Auth Service';
+          const pCode = (sv.procedure && (sv.procedure.raw || sv.procedure.procedure_code || sv.procedure.code)) || 'Auth Service';
           procItems.push(`${pCode} ($${(parseFloat(sv.charge_amount) || 0).toFixed(2)})`);
         });
         (ev.review_results || []).forEach(r => {
@@ -4359,9 +4431,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               const pe = firstLocal(pr, 'playingEntity');
               const ce = pe ? firstLocal(pe, 'code') : null;
               if (ce && (ce.getAttribute('displayName') || ce.getAttribute('code'))) {
+                const algCode = ce.getAttribute('code') || '';
                 allergies.push({
                   substance: ce.getAttribute('displayName') || 'Allergen',
-                  rxnorm_code: ce.getAttribute('code') || '',
+                  code: algCode,
+                  rxnorm_code: algCode,
                   reaction: secText.slice(0, 80) || 'Documented Reaction',
                   severity: /severe/i.test(secText) ? 'Severe' : 'Moderate'
                 });
@@ -4386,11 +4460,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
           } else if (loinc === '11450-4' || /problem|diagnos/i.test(secTitle)) {
             byLocal(sec, 'value').forEach(v => {
-              if (v.getAttribute('displayName') || v.getAttribute('code')) {
+              const code = v.getAttribute('code') || '';
+              const disp = v.getAttribute('displayName') || '';
+              if ((disp || code) && !['Active', 'Resolved', 'Inactive'].includes(disp) && code !== '55561003') {
                 problems.push({
-                  code: v.getAttribute('code') || 'ICD-10',
-                  problem_name: v.getAttribute('displayName') || secText.slice(0, 60),
-                  status: 'active'
+                  code: code || 'ICD-10',
+                  problem_name: disp || secText.slice(0, 60),
+                  status: 'Active'
                 });
               }
             });
@@ -4399,9 +4475,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               const c = firstLocal(obs, 'code');
               const v = firstLocal(obs, 'value');
               if (c && v && v.getAttribute('value')) {
+                const vName = c.getAttribute('displayName') || c.getAttribute('code') || 'Vital';
+                const vCode = c.getAttribute('code') || '';
                 vitals.push({
-                  vital_sign: c.getAttribute('displayName') || c.getAttribute('code') || 'Vital',
-                  code: c.getAttribute('code') || '',
+                  measurement_name: vName,
+                  loinc_code: vCode,
+                  vital_sign: vName,
+                  code: vCode,
                   value: v.getAttribute('value') || '',
                   unit: v.getAttribute('unit') || ''
                 });
@@ -4438,14 +4518,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function clientSideFallbackParse(rawText, customFilename = '') {
       const t0 = performance.now();
-      const trimmed = rawText.trim();
-      const elemSep = trimmed.startsWith('ISA') && trimmed.length > 3 ? trimmed[3] : '*';
+      const trimmed = rawText.replace(/^\uFEFF/, '').trim();
+      const elemSep = trimmed.startsWith('ISA') && trimmed.length >= 4 ? trimmed[3] : '*';
       let compSep = ':';
-      let segTerm = trimmed.includes('~') ? '~' : '\n';
+      let segTerm = (trimmed.startsWith('ISA') && trimmed.length >= 106)
+        ? trimmed[105]
+        : (trimmed.includes('~') ? '~' : '\n');
+      if (segTerm === '\r' && trimmed.length > 106 && trimmed[106] === '\n') {
+        segTerm = '\r\n';
+      }
       if (trimmed.startsWith('ISA')) {
-        const isaFieldsPreview = trimmed.split(segTerm)[0].split(elemSep);
-        if (isaFieldsPreview.length >= 17 && isaFieldsPreview[16]) {
-          compSep = isaFieldsPreview[16][0] || ':';
+        if (trimmed.length >= 106) {
+          compSep = trimmed[104] || ':';
+        } else {
+          const isaFieldsPreview = trimmed.split(segTerm)[0].split(elemSep);
+          if (isaFieldsPreview.length >= 17 && isaFieldsPreview[16]) {
+            compSep = isaFieldsPreview[16][0] || ':';
+          }
         }
       }
 
@@ -4472,6 +4561,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
 
       let lastEntityObj = null;
+      let current835ServiceLine = null;
 
       rawSegs.forEach((s, i) => {
         const p = s.split(elemSep);
@@ -4623,12 +4713,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               adjustments: [],
               service_lines: []
             });
+            current835ServiceLine = null;
           } else if (id === 'CAS' && parsedTx.claims.length > 0) {
             const grp = p[1] || 'CO';
             const grpNames = { 'CO': 'Contractual Obligations', 'PR': 'Patient Responsibility', 'OA': 'Other Adjustments', 'PI': 'Payer Initiated Reductions' };
+            const targetAdjs = current835ServiceLine
+              ? current835ServiceLine.adjustments
+              : parsedTx.claims[parsedTx.claims.length - 1].adjustments;
             for (let k = 2; k < p.length; k += 3) {
               if (!p[k]) break;
-              parsedTx.claims[parsedTx.claims.length - 1].adjustments.push({
+              targetAdjs.push({
                 group_code: grp,
                 group_description: grpNames[grp] || 'Adjustment',
                 reason_code: p[k],
@@ -4638,29 +4732,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
           } else if (id === 'SVC' && parsedTx.claims.length > 0) {
             const procParts = (p[1] || '').split(compSep);
-            parsedTx.claims[parsedTx.claims.length - 1].service_lines.push({
-              procedure: { raw: p[1] || '', procedure_code: procParts[1] || p[1] || 'SVC' },
-              charge_amount: parseFloat(p[2] || 0) || 0,
-              payment_amount: parseFloat(p[3] || 0) || 0,
-              unit_count: p[5] || '1'
-            });
+            const chg = parseFloat(p[2] || 0) || 0;
+            const pay = parseFloat(p[3] || 0) || 0;
+            current835ServiceLine = {
+              procedure: { raw: p[1] || '', code: procParts[1] || p[1] || 'SVC', procedure_code: procParts[1] || p[1] || 'SVC' },
+              line_charge_amount: chg,
+              line_payment_amount: pay,
+              charge_amount: chg,
+              payment_amount: pay,
+              unit_count: p[5] || '1',
+              adjustments: []
+            };
+            parsedTx.claims[parsedTx.claims.length - 1].service_lines.push(current835ServiceLine);
           } else if (id === 'STC') {
             const stcParts = (p[1] || '').split(compSep);
-            parsedTx.required_attachments.push({
-              status_category_code: stcParts[0] || 'R4',
-              status_code: stcParts[1] || '',
-              action_code: p[3] || 'A4',
-              action_description: p[3] === 'U' ? 'Rejected' : 'Pended for Clinical Documentation',
-              claim_charge_amount: parseFloat(p[4] || 0) || 0,
-              attachment_report_type_code: '09',
-              attachment_report_type_description: 'Progress Notes / Medical Record',
-              attachment_transmission_code: 'EL',
-              attachment_control_number: ''
-            });
+            const catCode = stcParts[0] || '';
+            const actionCode = p[3] || '';
+            if (catCode.startsWith('R') || actionCode === 'A4') {
+              const chgAmt = parseFloat(p[4] || 0) || 0;
+              parsedTx.required_attachments.push({
+                status_category_code: catCode || 'R4',
+                status_code: stcParts[1] || '',
+                action_code: actionCode || 'A4',
+                action_description: actionCode === 'U' ? 'Rejected' : 'Pended for Clinical Documentation',
+                submitted_charges: chgAmt,
+                claim_charge_amount: chgAmt,
+                attachment_report_type_code: '',
+                attachment_report_type_description: 'Progress Notes / Medical Record',
+                attachment_transmission_code: 'EL',
+                attachment_control_number: ''
+              });
+            }
           } else if (id === 'PWK') {
             const pwkNames = { '09': 'Progress Notes', 'AS': 'Admission Summary', 'B2': 'Prescription', 'DG': 'Diagnostic Report', 'DS': 'Discharge Summary', 'OB': 'Operative Note', 'OZ': 'Support Data for Claim' };
             const rptCode = p[1] || '09';
-            if (parsedTx.required_attachments.length > 0 && !parsedTx.required_attachments[parsedTx.required_attachments.length - 1].attachment_control_number) {
+            if (parsedTx.required_attachments.length > 0 && !parsedTx.required_attachments[parsedTx.required_attachments.length - 1].attachment_report_type_code) {
               const lastReq = parsedTx.required_attachments[parsedTx.required_attachments.length - 1];
               lastReq.attachment_report_type_code = rptCode;
               lastReq.attachment_report_type_description = pwkNames[rptCode] || `Report ${rptCode}`;
@@ -4737,7 +4843,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         paid = parseFloat(parsedTx.financial_information.total_payment_amount) || paid;
       }
       parsedTx.required_attachments.forEach(r => {
-        pendedExposure += parseFloat(r.claim_charge_amount) || 0;
+        pendedExposure += parseFloat(r.submitted_charges || r.claim_charge_amount) || 0;
       });
 
       // Build HIPAA 5010 envelope validation audit rows
@@ -4818,7 +4924,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           filename: cleanName,
           source_path: `uploaded/${cleanName}`,
           sha256: digest16,
-          sha256_full: digest16.repeat(4),
+          sha256_full: null,
+          hash_algorithm: 'fnv1a-64-client',
           byte_size: new Blob([trimmed]).size,
           line_count: rawSegs.length,
           parse_ms: Number(elapsed.toFixed(2)),
@@ -4977,13 +5084,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       reader.readAsText(file);
     }
 
+    function formatDocumentId(docId, fallback = '') {
+      if (!docId) return fallback;
+      if (typeof docId === 'object') {
+        return docId.extension || docId.root || fallback;
+      }
+      return String(docId);
+    }
+
     function escapeHtml(str) {
       if (str === null || str === undefined) return '';
       return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     /* ==========================================================================
@@ -5090,13 +5206,25 @@ def generate_html_dashboard(
         "telemetry_events": ws_telemetry,
     }
 
-    # Safely serialize JSON for embedding inside <script> without premature </script> closure
-    bundle_json = json.dumps(bundle, ensure_ascii=True, default=str).replace("</", "<\\/")
+    # Safely serialize JSON for embedding inside <script> (escapes </script>, <!--, and raw HTML tags)
+    bundle_json = (
+        json.dumps(bundle, ensure_ascii=True, default=str)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
-    html = HTML_TEMPLATE.replace("__TITLE__", title)
-    html = html.replace("__TX_BADGE__", tx_badge)
-    html = html.replace("__GENERATED_AT__", generated_at)
-    html = html.replace("__BUNDLE_JSON__", bundle_json)
+    replacements = {
+        "__TITLE__": html_lib.escape(str(title), quote=True),
+        "__TX_BADGE__": html_lib.escape(str(tx_badge), quote=True),
+        "__GENERATED_AT__": html_lib.escape(str(generated_at), quote=True),
+        "__BUNDLE_JSON__": bundle_json,
+    }
+    html = re.sub(
+        r"__(?:TITLE|TX_BADGE|GENERATED_AT|BUNDLE_JSON)__",
+        lambda m: replacements[m.group(0)],
+        HTML_TEMPLATE,
+    )
     return html
 
 

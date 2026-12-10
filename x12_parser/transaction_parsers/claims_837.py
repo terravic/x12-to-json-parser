@@ -3,7 +3,7 @@ X12 837 (Health Care Claim - Professional & Institutional) Parser.
 """
 
 from typing import Dict, List, Any, Optional
-from ..engine.segment_parser import ParsedSegment
+from ..engine.segment_parser import ParsedSegment, safe_float
 from ..engine.dictionary import get_code_description
 
 
@@ -19,12 +19,16 @@ class Claims837Parser:
             "receiver": {},
             "billing_provider": {},
             "subscriber": {},
+            "subscribers": [],
             "payer": {},
             "patient": {},
             "claims": [],
         }
 
         current_entity_loop = ""
+        current_entity_obj: Optional[Dict[str, Any]] = None
+        current_subscriber: Optional[Dict[str, Any]] = None
+        current_patient: Optional[Dict[str, Any]] = None
         current_claim: Optional[Dict[str, Any]] = None
         current_service_line: Optional[Dict[str, Any]] = None
 
@@ -42,6 +46,15 @@ class Claims837Parser:
                     "claim_encounter_identifier": f.get("reference_identification", ""),
                 }
 
+            elif seg_id == "HL":
+                # A new hierarchical loop (Loop 2000A/2000B/2000C) exits any active claim loop
+                current_claim = None
+                current_service_line = None
+                current_entity_obj = None
+                level_code = f.get("hierarchical_level_code", "")
+                if level_code in ("20", "22"):
+                    current_patient = None
+
             elif seg_id == "NM1":
                 entity_code = f.get("entity_identifier_code", "")
                 entity_info = {
@@ -58,41 +71,49 @@ class Claims837Parser:
                     if entity_code == "41":  # Submitter
                         result["submitter"] = entity_info
                         current_entity_loop = "submitter"
+                        current_entity_obj = entity_info
                     elif entity_code == "40":  # Receiver
                         result["receiver"] = entity_info
                         current_entity_loop = "receiver"
+                        current_entity_obj = entity_info
                     elif entity_code == "85":  # Billing Provider
                         result["billing_provider"] = entity_info
                         current_entity_loop = "billing_provider"
+                        current_entity_obj = entity_info
                     elif entity_code == "IL":  # Subscriber
                         result["subscriber"] = entity_info
+                        result["subscribers"].append(entity_info)
+                        current_subscriber = entity_info
                         current_entity_loop = "subscriber"
+                        current_entity_obj = entity_info
                     elif entity_code == "PR":  # Payer
                         result["payer"] = entity_info
                         current_entity_loop = "payer"
+                        current_entity_obj = entity_info
                     elif entity_code == "QC":  # Patient
                         result["patient"] = entity_info
+                        current_patient = entity_info
                         current_entity_loop = "patient"
+                        current_entity_obj = entity_info
                 else:
                     # Inside claim loop
                     if entity_code == "82":  # Rendering Provider
                         current_claim["rendering_provider"] = entity_info
+                        current_entity_obj = entity_info
                     elif entity_code == "DN":  # Referring Provider
                         current_claim["referring_provider"] = entity_info
+                        current_entity_obj = entity_info
                     elif entity_code == "77":  # Service Facility Location
                         current_claim["service_facility"] = entity_info
+                        current_entity_obj = entity_info
 
             elif seg_id == "N3":
                 addr = {
                     "address_line_1": f.get("address_line_1", ""),
                     "address_line_2": f.get("address_line_2", ""),
                 }
-                if current_entity_loop == "billing_provider":
-                    result["billing_provider"]["address"] = addr
-                elif current_entity_loop == "subscriber":
-                    result["subscriber"]["address"] = addr
-                elif current_entity_loop == "patient":
-                    result["patient"]["address"] = addr
+                if current_entity_obj is not None:
+                    current_entity_obj["address"] = addr
 
             elif seg_id == "N4":
                 geo = {
@@ -100,28 +121,22 @@ class Claims837Parser:
                     "state": f.get("state_or_province_code", ""),
                     "postal_code": f.get("postal_code", ""),
                 }
-                if current_entity_loop == "billing_provider":
-                    result["billing_provider"]["geographic_location"] = geo
-                elif current_entity_loop == "subscriber":
-                    result["subscriber"]["geographic_location"] = geo
-                elif current_entity_loop == "patient":
-                    result["patient"]["geographic_location"] = geo
+                if current_entity_obj is not None:
+                    current_entity_obj["geographic_location"] = geo
 
             elif seg_id == "DMG":
                 dmg = {
                     "date_of_birth": f.get("date_of_birth", ""),
                     "gender": f.get("gender_code", ""),
                 }
-                if current_entity_loop == "subscriber":
-                    result["subscriber"]["demographics"] = dmg
-                elif current_entity_loop == "patient":
-                    result["patient"]["demographics"] = dmg
+                if current_entity_loop in ("subscriber", "patient") and current_entity_obj is not None:
+                    current_entity_obj["demographics"] = dmg
 
             elif seg_id == "CLM":
                 charge_amt = f.get("total_claim_charge_amount", "0")
                 current_claim = {
                     "claim_id": f.get("claim_submitters_identifier", ""),
-                    "total_claim_charge_amount": float(charge_amt) if charge_amt else 0.0,
+                    "total_claim_charge_amount": safe_float(charge_amt, 0.0),
                     "claim_filing_indicator": f.get("claim_filing_indicator_code", ""),
                     "place_of_service": f.get("health_care_service_location_information", ""),
                     "signature_indicator": f.get("provider_or_supplier_signature_indicator", ""),
@@ -132,6 +147,10 @@ class Claims837Parser:
                     "attachments": [],
                     "service_lines": [],
                 }
+                if current_subscriber is not None:
+                    current_claim["subscriber"] = dict(current_subscriber)
+                if current_patient is not None:
+                    current_claim["patient"] = dict(current_patient)
                 result["claims"].append(current_claim)
                 current_service_line = None
 
@@ -185,8 +204,8 @@ class Claims837Parser:
                 charge = f.get("line_item_charge_amount", "0")
                 units = f.get("service_unit_count", "1")
                 current_service_line["procedure"] = proc
-                current_service_line["charge_amount"] = float(charge) if charge else 0.0
-                current_service_line["unit_count"] = float(units) if units else 1.0
+                current_service_line["charge_amount"] = safe_float(charge, 0.0)
+                current_service_line["unit_count"] = safe_float(units, 1.0)
                 if seg_id == "SV1":
                     current_service_line["place_of_service"] = f.get("place_of_service_code", "")
                 elif seg_id == "SV2":

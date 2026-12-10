@@ -41,6 +41,27 @@ class Test277AttachmentRequest(unittest.TestCase):
         self.assertEqual(att["action_code"], "A4")
         self.assertEqual(att["action_description"], "Pended / Additional Information Required")
 
+    def test_277_multiple_pwk_segments_preserve_all_attachments(self):
+        x12 = (
+            "ST*277*0001~"
+            "NM1*IL*1*DOE*JOHN~"
+            "TRN*1*CLM-MULTI-1~"
+            "REF*1K*ICN-1~"
+            "STC*R4:294:PR*20260814*A4*4250.00*0.00~"
+            "PWK*09*EL***AC*CTRL-1~"
+            "PWK*OB*FX***AC*CTRL-2~"
+            "SE*8*0001~"
+        )
+        tx = X12Parser.parse(x12)["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        req_attachments = tx["required_attachments"]
+        self.assertEqual(len(req_attachments), 2)
+        self.assertEqual(req_attachments[0]["attachment_report_type_code"], "09")
+        self.assertEqual(req_attachments[0]["attachment_control_number"], "CTRL-1")
+        self.assertEqual(req_attachments[0]["submitted_charges"], 4250.0)
+        self.assertEqual(req_attachments[1]["attachment_report_type_code"], "OB")
+        self.assertEqual(req_attachments[1]["attachment_control_number"], "CTRL-2")
+        self.assertEqual(req_attachments[1]["status_category_code"], "R4")
+
 
 if __name__ == "__main__":
     unittest.main()

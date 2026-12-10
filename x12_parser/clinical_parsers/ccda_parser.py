@@ -427,6 +427,16 @@ class CCDAParser:
 
         return medications
 
+    def _iter_top_level_observations(self, elem: ET.Element) -> List[ET.Element]:
+        """Collect top-level <observation> elements inside an entry without descending into nested observations."""
+        found: List[ET.Element] = []
+        for child in elem:
+            if _clean_tag(child) == "observation":
+                found.append(child)
+            else:
+                found.extend(self._iter_top_level_observations(child))
+        return found
+
     def _parse_problems(self) -> List[Dict[str, Any]]:
         """Parse Problems and Diagnoses section (LOINC 11450-4)."""
         problems: List[Dict[str, Any]] = []
@@ -434,34 +444,47 @@ class CCDAParser:
         if sec is None:
             return problems
 
+        status_template_roots = {
+            "2.16.840.1.113883.10.20.22.4.6",  # Problem Status Observation
+            "2.16.840.1.113883.10.20.22.4.5",  # Health Status Observation
+        }
+        status_loinc_codes = {"33999-4", "11323-3"}
+
         entries = [e for e in sec if _clean_tag(e) == "entry"]
         for entry in entries:
-            for obs in entry.iter():
-                if _clean_tag(obs) == "observation":
-                    val_elem = self._find_child_by_tag(obs, "value")
-                    if val_elem is not None and val_elem.attrib.get("code"):
-                        prob_name = val_elem.attrib.get("displayName", "")
-                        prob_code = val_elem.attrib.get("code", "")
-                        code_sys = val_elem.attrib.get("codeSystemName", "ICD-10-CM")
+            for obs in self._iter_top_level_observations(entry):
+                template_roots = {
+                    t.attrib.get("root", "") for t in obs if _clean_tag(t) == "templateId"
+                }
+                obs_code_elem = self._find_child_by_tag(obs, "code")
+                obs_code = obs_code_elem.attrib.get("code", "") if obs_code_elem is not None else ""
+                if template_roots & status_template_roots or obs_code in status_loinc_codes:
+                    continue
 
-                        onset_date = ""
-                        eff_time = self._find_child_by_tag(obs, "effectiveTime")
-                        if eff_time is not None:
-                            low = self._find_child_by_tag(eff_time, "low")
-                            onset_date = low.attrib.get("value", "") if low is not None else eff_time.attrib.get("value", "")
+                val_elem = self._find_child_by_tag(obs, "value")
+                if val_elem is not None and val_elem.attrib.get("code"):
+                    prob_name = val_elem.attrib.get("displayName", "")
+                    prob_code = val_elem.attrib.get("code", "")
+                    code_sys = val_elem.attrib.get("codeSystemName", "ICD-10-CM")
 
-                        status = "Active"
-                        for er in obs.iter():
-                            if _clean_tag(er) == "value" and er.attrib.get("displayName") in ("Active", "Resolved", "Inactive"):
-                                status = er.attrib.get("displayName")
+                    onset_date = ""
+                    eff_time = self._find_child_by_tag(obs, "effectiveTime")
+                    if eff_time is not None:
+                        low = self._find_child_by_tag(eff_time, "low")
+                        onset_date = low.attrib.get("value", "") if low is not None else eff_time.attrib.get("value", "")
 
-                        problems.append({
-                            "problem_name": prob_name or "Condition",
-                            "code": prob_code,
-                            "code_system": code_sys,
-                            "status": status,
-                            "onset_date": onset_date,
-                        })
+                    status = "Active"
+                    for er in obs.iter():
+                        if _clean_tag(er) == "value" and er.attrib.get("displayName") in ("Active", "Resolved", "Inactive"):
+                            status = er.attrib.get("displayName")
+
+                    problems.append({
+                        "problem_name": prob_name or "Condition",
+                        "code": prob_code,
+                        "code_system": code_sys,
+                        "status": status,
+                        "onset_date": onset_date,
+                    })
 
         if not problems and sec is not None:
             text_elem = self._find_child_by_tag(sec, "text")

@@ -3,6 +3,7 @@ Structure Tests for X12 Parser.
 Validates ISA/GS/ST/SE/GE/IEA envelopes, custom delimiters, and segment tokenization.
 """
 
+import json
 import unittest
 from x12_parser.engine.tokenizer import X12Tokenizer, X12Delimiters
 from x12_parser.engine.base_parser import X12Parser
@@ -78,6 +79,112 @@ class TestEngineStructure(unittest.TestCase):
         self.assertEqual(summary.get("total_functional_groups_count"), 1)
         self.assertEqual(summary.get("total_transaction_sets_count"), 1)
         self.assertGreater(summary.get("total_segments_count"), 15)
+
+    def test_all_samples_strict_json_serializable_and_se01_parity(self):
+        samples = [
+            "sample_837_claim.x12",
+            "sample_835_remittance.x12",
+            "sample_277_request.x12",
+            "sample_275_ccda_response.x12",
+            "sample_271_response.x12",
+            "sample_270_inquiry.x12",
+            "sample_278_prior_auth.x12",
+        ]
+        for name in samples:
+            parsed = X12Parser.parse(read_sample(name))
+            # Must serialize cleanly WITHOUT default=str (catches raw ParsedSegment leaks)
+            serialized = json.dumps(parsed)
+            self.assertNotIn("ParsedSegment object at", serialized)
+            tx = parsed["functional_groups"][0]["transaction_sets"][0]
+            se_count = int(tx["transaction_trailer"]["fields"]["number_of_included_segments"])
+            self.assertEqual(se_count, len(tx["segments"]), f"SE01 mismatch in {name}")
+
+    def test_cyclic_hl_loops_do_not_vanish_or_fail_json_dumps(self):
+        cyclic_x12 = (
+            "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *260814*1200*^*00501*000000001*0*P*:~"
+            "GS*HC*SENDER*RECEIVER*20260814*1200*1*X*005010X222A1~"
+            "ST*837*0001*005010X222A1~"
+            "HL*1*2*20*1~"
+            "NM1*85*2*PROVIDER A~"
+            "HL*2*1*22*1~"
+            "NM1*IL*1*DOE*JOHN~"
+            "HL*3*3*22*0~"
+            "NM1*IL*1*SELF*LOOP~"
+            "SE*8*0001~GE*1*1~IEA*1*000000001~"
+        )
+        parsed = X12Parser.parse(cyclic_x12)
+        serialized = json.dumps(parsed)
+        self.assertIn("PROVIDER A", serialized)
+        loops = parsed["functional_groups"][0]["transaction_sets"][0]["hierarchical_loops"]["hierarchical_loops"]
+        self.assertGreaterEqual(len(loops), 2)
+
+        def collect_ids(nodes):
+            ids = []
+            for n in nodes:
+                ids.append(n["hl_id"])
+                ids.extend(collect_ids(n.get("child_hls", [])))
+            return ids
+
+        self.assertEqual(set(collect_ids(loops)), {"1", "2", "3"})
+
+    def test_detect_delimiters_short_isa_bom_and_lf_blank_line(self):
+        # 3-char ISA must not raise IndexError
+        delims_short = X12Tokenizer.detect_delimiters("ISA")
+        self.assertEqual(delims_short.element_separator, "*")
+        self.assertEqual(delims_short.segment_terminator, "~")
+
+        # UTF-8 BOM stripped cleanly
+        bom_x12 = "\ufeff" + read_sample("sample_270_inquiry.x12")
+        parsed_bom = X12Parser.parse(bom_x12)
+        self.assertEqual(parsed_bom["interchange_header"]["segment_id"], "ISA")
+        self.assertEqual(parsed_bom["summary"]["total_transaction_sets_count"], 1)
+
+        # LF terminator followed by blank line must stay "\n", not "\n\n"
+        lf_x12 = (
+            "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *260814*1200*^*00501*000000001*0*P*:\n"
+            "\n"
+            "GS*HS*SENDER*RECEIVER*20260814*1200*1*X*005010X279A1\n"
+            "ST*270*0001*005010X279A1\n"
+            "EQ*30\n"
+            "SE*3*0001\n"
+            "GE*1*1\n"
+            "IEA*1*000000001\n"
+        )
+        delims_lf = X12Tokenizer.detect_delimiters(lf_x12)
+        self.assertEqual(delims_lf.segment_terminator, "\n")
+        parsed_lf = X12Parser.parse(lf_x12)
+        self.assertEqual(parsed_lf["summary"]["total_transaction_sets_count"], 1)
+
+    def test_multibyte_utf8_bds_byte_length_does_not_swallow_se(self):
+        xml = '<?xml version="1.0" encoding="UTF-8"?><ClinicalDocument><title>37.5°C — 50μg</title></ClinicalDocument>'
+        byte_len = len(xml.encode("utf-8"))
+        self.assertGreater(byte_len, len(xml))
+        x12 = (
+            "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *260814*1200*^*00501*000000001*0*P*:~"
+            "GS*PI*SENDER*RECEIVER*20260814*1200*1*X*005010X210~"
+            "ST*275*0001*005010X210~"
+            f"BDS*XML*{byte_len}*{xml}~"
+            "SE*3*0001~GE*1*1~IEA*1*000000001~"
+        )
+        parsed = X12Parser.parse(x12)
+        tx = parsed["functional_groups"][0]["transaction_sets"][0]
+        self.assertEqual(tx["transaction_trailer"]["segment_id"], "SE")
+        clin = tx["parsed_transaction"]["attached_clinical_data"]
+        self.assertNotIn("error", clin)
+        self.assertEqual(clin["document_metadata"]["title"], "37.5°C — 50μg")
+
+    def test_unclosed_st_and_isolated_group_count(self):
+        x12 = (
+            "ST*270*0001~EQ*30~"
+            "ST*270*0002~EQ*98~SE*3*0002~"
+        )
+        parsed = X12Parser.parse(x12)
+        self.assertEqual(parsed["summary"]["total_functional_groups_count"], len(parsed["functional_groups"]))
+        self.assertEqual(parsed["summary"]["total_functional_groups_count"], 1)
+        self.assertEqual(parsed["summary"]["total_transaction_sets_count"], 2)
+        txs = parsed["functional_groups"][0]["transaction_sets"]
+        self.assertEqual(txs[0]["parsed_transaction"]["inquiries"][0]["service_type_code"], "30")
+        self.assertEqual(txs[1]["parsed_transaction"]["inquiries"][0]["service_type_code"], "98")
 
 
 if __name__ == "__main__":

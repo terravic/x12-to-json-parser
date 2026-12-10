@@ -3,7 +3,7 @@ X12 835 (Health Care Claim Payment / Electronic Remittance Advice - ERA) Parser.
 """
 
 from typing import Dict, List, Any, Optional
-from ..engine.segment_parser import ParsedSegment
+from ..engine.segment_parser import ParsedSegment, safe_float
 from ..engine.dictionary import get_code_description
 
 
@@ -42,7 +42,7 @@ class Remittance835Parser:
                 pay_amt = f.get("total_actual_provider_payment_amount", "0")
                 result["financial_information"] = {
                     "transaction_handling_code": f.get("transaction_handling_code", ""),
-                    "total_payment_amount": float(pay_amt) if pay_amt else 0.0,
+                    "total_payment_amount": safe_float(pay_amt, 0.0),
                     "credit_debit_flag": f.get("credit_debit_flag_code", ""),
                     "payment_method": f.get("payment_method_code", ""),
                     "payment_effective_date": f.get("check_or_eft_effective_date", ""),
@@ -86,9 +86,9 @@ class Remittance835Parser:
                     result["payee"]["geographic_location"] = geo
 
             elif seg_id == "CLP":
-                charge_amt = float(f.get("total_claim_charge_amount", "0") or 0.0)
-                pay_amt = float(f.get("claim_payment_amount", "0") or 0.0)
-                patient_resp = float(f.get("patient_responsibility_amount", "0") or 0.0)
+                charge_amt = safe_float(f.get("total_claim_charge_amount"), 0.0)
+                pay_amt = safe_float(f.get("claim_payment_amount"), 0.0)
+                patient_resp = safe_float(f.get("patient_responsibility_amount"), 0.0)
                 status_code = f.get("claim_status_code", "")
 
                 current_claim = {
@@ -140,9 +140,9 @@ class Remittance835Parser:
                     current_claim["adjustments"].extend(adjustments)
 
             elif seg_id == "SVC" and current_claim is not None:
-                line_charge = float(f.get("line_item_charge_amount", "0") or 0.0)
-                line_pay = float(f.get("line_item_provider_payment_amount", "0") or 0.0)
-                units = float(f.get("units_of_service_paid_count", "1") or 1.0)
+                line_charge = safe_float(f.get("line_item_charge_amount"), 0.0)
+                line_pay = safe_float(f.get("line_item_provider_payment_amount"), 0.0)
+                units = safe_float(f.get("units_of_service_paid_count"), 1.0)
 
                 current_service_line = {
                     "line_item_number": len(current_claim["service_lines"]) + 1,
@@ -156,14 +156,20 @@ class Remittance835Parser:
                 current_claim["service_lines"].append(current_service_line)
 
             elif seg_id == "PLB":
-                adj_id = f.get("adjustment_identifier_1", "")
-                adj_amt = float(f.get("provider_adjustment_amount_1", "0") or 0.0)
-                result["provider_adjustments"].append({
-                    "provider_identifier": f.get("provider_identifier", ""),
-                    "fiscal_period_date": f.get("fiscal_period_date", ""),
-                    "adjustment_identifier": adj_id,
-                    "adjustment_amount": adj_amt,
-                })
+                provider_id = f.get("provider_identifier", "")
+                fiscal_date = f.get("fiscal_period_date", "")
+                for i in range(1, 7):
+                    adj_id = f.get(f"adjustment_identifier_{i}", "")
+                    adj_amt_raw = f.get(f"provider_adjustment_amount_{i}")
+                    if adj_amt_raw is None:
+                        adj_amt_raw = f.get(f"adjustment_amount_{i}", "")
+                    if adj_id or (adj_amt_raw not in (None, "")):
+                        result["provider_adjustments"].append({
+                            "provider_identifier": provider_id,
+                            "fiscal_period_date": fiscal_date,
+                            "adjustment_identifier": adj_id,
+                            "adjustment_amount": safe_float(adj_amt_raw, 0.0),
+                        })
 
         return result
 
@@ -180,13 +186,13 @@ class Remittance835Parser:
             qty_str = f.get(f"adjustment_quantity_{i}", "")
 
             if reason_code or amount_str:
-                amt = float(amount_str) if amount_str else 0.0
+                amt = safe_float(amount_str, 0.0)
                 adjustments.append({
                     "group_code": group_code,
                     "group_description": group_desc,
                     "reason_code": reason_code,
                     "adjustment_amount": amt,
-                    "quantity": float(qty_str) if qty_str else None,
+                    "quantity": safe_float(qty_str, None),
                 })
 
         return adjustments

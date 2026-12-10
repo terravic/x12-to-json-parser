@@ -37,6 +37,11 @@ class PriorAuthParser:
                     "time": f.get("time", ""),
                 }
 
+            elif seg_id == "HL":
+                if f.get("hierarchical_level_code", "") in ("20", "21", "22"):
+                    current_event = None
+                    current_service = None
+
             elif seg_id == "NM1":
                 entity_code = f.get("entity_identifier_code", "")
                 entity_info = {
@@ -46,14 +51,14 @@ class PriorAuthParser:
                     "identification_code_qualifier": f.get("identification_code_qualifier", ""),
                     "identification_code": f.get("identification_code", ""),
                 }
-                if entity_code in ("PR", "UM", "40"):
+                if current_event is not None and entity_code in ("82", "77", "1P"):
+                    current_event["service_provider"] = entity_info
+                elif entity_code in ("PR", "UM", "40"):
                     result["utilization_management_organization"] = entity_info
                 elif entity_code in ("1P", "FA", "85", "41"):
                     result["requester"] = entity_info
                 elif entity_code == "IL":
                     result["subscriber"] = entity_info
-                elif entity_code in ("82", "77", "1P") and current_event:
-                    current_event["service_provider"] = entity_info
 
             elif seg_id == "UM":
                 current_event = {

@@ -2,43 +2,41 @@
 Tests for OpenAPI specification, Skill/Plugin manifests, and API Server.
 """
 
+import http.client
 import os
 import json
-import time
+import re
 import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
 import urllib.error
-from http.server import HTTPServer
+from unittest import mock
 
-from x12_parser.api.server import X12APIRequestHandler
+from x12_parser.api.server import MAX_BODY_BYTES, X12APIRequestHandler, X12HTTPServer, _parse_port
+from x12_parser.ui.dashboard_generator import compute_dataset_telemetry, detect_host_system_theme
 from sample_data import read_sample
-
-
-def get_free_port():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 class TestAPIAndManifests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.port = get_free_port()
-        cls.server = HTTPServer(("127.0.0.1", cls.port), X12APIRequestHandler)
+        cls.server = X12HTTPServer(("127.0.0.1", 0), X12APIRequestHandler)
+        cls.port = cls.server.server_address[1]
+        cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         cls.server_thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.server_thread.start()
         cls.base_url = f"http://127.0.0.1:{cls.port}"
-        time.sleep(0.1)
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        cls.server_thread.join(timeout=5)
 
     def test_openapi_json_schema(self):
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -87,7 +85,7 @@ class TestAPIAndManifests(unittest.TestCase):
     def test_server_dashboard_endpoint(self):
         url = f"{self.base_url}/dashboard"
         req = urllib.request.Request(url)
-        with urllib.request.urlopen(req) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("text/html", resp.headers.get("Content-Type", ""))
             html_content = resp.read().decode("utf-8")
@@ -97,7 +95,7 @@ class TestAPIAndManifests(unittest.TestCase):
     def test_server_health_endpoint(self):
         url = f"{self.base_url}/v1/health"
         req = urllib.request.Request(url)
-        with urllib.request.urlopen(req) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(data.get("status"), "healthy")
@@ -115,7 +113,7 @@ class TestAPIAndManifests(unittest.TestCase):
             data=payload,
             headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(data.get("request_context"), "Automated Unit Test Submission")
@@ -134,7 +132,7 @@ class TestAPIAndManifests(unittest.TestCase):
             data=payload,
             headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             data = json.loads(resp.read().decode("utf-8"))
             tx = data["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
@@ -202,7 +200,7 @@ class TestAPIAndManifests(unittest.TestCase):
     def test_server_sse_events_endpoint(self):
         url = f"{self.base_url}/v1/events?once=1"
         req = urllib.request.Request(url)
-        with urllib.request.urlopen(req) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
             payload = resp.read().decode("utf-8")
@@ -219,7 +217,7 @@ class TestAPIAndManifests(unittest.TestCase):
             data=payload,
             headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("text/html", resp.headers.get("Content-Type", ""))
             html_out = resp.read().decode("utf-8")
@@ -264,7 +262,7 @@ class TestAPIAndManifests(unittest.TestCase):
             data=payload,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             record = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(str(record.get("id", "")).startswith("sse_"))
@@ -285,6 +283,219 @@ class TestAPIAndManifests(unittest.TestCase):
             "include_telemetry=1",
         ]:
             self.assertIn(symbol, html)
+
+    def test_http_boundary_validation_and_error_schema(self):
+        # 1. Malformed Content-Length values: non-numeric, negative, oversized
+        for cl_val, expected_status in [("abc", 400), ("-1", 400), (str(MAX_BODY_BYTES + 1), 413)]:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                raw_req = (
+                    f"POST /v1/parse/x12 HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    f"Content-Length: {cl_val}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(raw_req)
+                raw_resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+            head, _, body = raw_resp.partition(b"\r\n\r\n")
+            self.assertIn(f" {expected_status} ".encode("ascii"), head)
+            err = json.loads(body.decode("utf-8"))
+            self.assertEqual(err.get("status_code"), expected_status)
+            self.assertIn("error", err)
+            self.assertIn("details", err)
+
+        # 2. Non-string raw_x12 must return 400, not crash
+        req_bad_type = urllib.request.Request(
+            f"{self.base_url}/v1/parse/x12",
+            data=json.dumps({"raw_x12": 12345}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req_bad_type, timeout=5)
+        self.assertEqual(ctx.exception.code, 400)
+        err_body = json.loads(ctx.exception.read().decode("utf-8"))
+        self.assertIn("details", err_body)
+
+        # 3. Case-insensitive Content-Type and exact query parameter parsing
+        raw_270 = read_sample("sample_270_inquiry.x12")
+        req_ci = urllib.request.Request(
+            f"{self.base_url}/v1/parse/x12?format=html_foo",
+            data=json.dumps({"raw_x12": raw_270}).encode("utf-8"),
+            headers={"Content-Type": "Application/JSON"},
+        )
+        with self.opener.open(req_ci, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+            parsed = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(parsed["summary"]["total_transaction_sets_count"], 1)
+
+        # 4. Non-X12 text must fail closed with 400
+        req_garbage = urllib.request.Request(
+            f"{self.base_url}/v1/parse/x12",
+            data=b"NOT AN X12 FILE",
+            headers={"Content-Type": "text/plain"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req_garbage, timeout=5)
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_proxy_env_isolation_and_live_sse_streaming(self):
+        # Ambient broken HTTP_PROXY must not affect proxy-free loopback opener
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"}):
+            with self.opener.open(f"{self.base_url}/v1/health", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+        # Verify live multi-threaded SSE streaming (without ?once=1)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/v1/events")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            # Read initial connected event
+            first_lines = b""
+            while b"\n\n" not in first_lines:
+                first_lines += resp.readline()
+            self.assertIn(b"event: status", first_lines)
+
+            # Concurrently POST a transaction and receive broadcast event
+            raw_270 = read_sample("sample_270_inquiry.x12")
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/parse/x12",
+                data=json.dumps({"raw_x12": raw_270}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with self.opener.open(req, timeout=5) as post_resp:
+                self.assertEqual(post_resp.status, 200)
+
+            update_lines = b""
+            while b"\n\n" not in update_lines:
+                update_lines += resp.readline()
+            self.assertIn(b"event: parse_update", update_lines)
+        finally:
+            conn.close()
+
+    def test_dashboard_xss_escaping_telemetry_and_field_parity(self):
+        from x12_parser import X12Parser
+
+        # 1. XSS escaping on title, GS08 badge, and single-pass placeholder safety
+        malicious_x12 = (
+            "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *260814*1200*^*00501*000000001*0*P*:~"
+            'GS*HC*SENDER*RECEIVER*20260814*1200*1*X*<img src=x onerror=alert(1)>~'
+            "ST*837*0001*005010X222A1~"
+            "NM1*IL*1*O'BRIEN');alert(2);//*JOHN~"
+            "SE*3*0001~GE*1*1~IEA*1*000000001~"
+        )
+        html = X12Parser.generate_dashboard(
+            malicious_x12,
+            title='<script>alert("title")</script> __TX_BADGE__',
+        )
+        self.assertNotIn('<script>alert("title")</script>', html)
+        self.assertNotIn("<img src=x onerror=alert(1)>", html)
+        self.assertIn("&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt; __TX_BADGE__", html)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html)
+        self.assertIn(".replace(/'/g, '&#39;')", html)
+        self.assertIn("data-seg-id=", html)
+        self.assertNotIn("findN1SegmentEntity(parsedTx,", html)
+        self.assertIn("sv.line_charge_amount", html)
+        self.assertIn("v.measurement_name", html)
+        self.assertIn("formatDocumentId(", html)
+        self.assertIn("parsedTx.attachment_metadata", html)
+
+        # 2. 277 pended exposure uses actual submitted_charges, not fabricated $1,500
+        x12_277 = (
+            "ST*277*0001~NM1*IL*1*DOE*JOHN~TRN*1*C1~"
+            "STC*R4:294:PR*20260814*A4*4250.00*0.00~PWK*09*EL***AC*ATT1~SE*6*0001~"
+        )
+        meta_277 = compute_dataset_telemetry(X12Parser.parse(x12_277), raw_x12=x12_277)
+        self.assertEqual(meta_277["financials"]["pended_exposure"], 4250.0)
+
+        # 3. 275 corrupt XML reports ERROR (not PASS) and severe allergy uses actual RxNorm code
+        x12_275_bad = "ST*275*0001~BDS*XML*25*<ClinicalDocument><broken~SE*3*0001~"
+        meta_275_bad = compute_dataset_telemetry(X12Parser.parse(x12_275_bad), raw_x12=x12_275_bad)
+        self.assertEqual(meta_275_bad["validation_status"], "ERROR")
+        ccda_rule = [v for v in meta_275_bad["validations"] if v["rule_id"] == "HL7-CCDA-21"][0]
+        self.assertEqual(ccda_rule["status"], "ERROR")
+
+        sulfa_xml = (
+            '<?xml version="1.0"?><ClinicalDocument xmlns="urn:hl7-org:v3"><component><structuredBody>'
+            '<component><section><code code="48765-2"/><entry><act><statusCode code="active"/>'
+            '<entryRelationship><observation><participant><participantRole><playingEntity>'
+            '<code code="10180" codeSystemName="RxNorm" displayName="Sulfamethoxazole"/>'
+            '</playingEntity></participantRole></participant><entryRelationship><observation>'
+            '<value displayName="Severe"/></observation></entryRelationship></observation>'
+            '</entryRelationship></act></entry></section></component></structuredBody></component></ClinicalDocument>'
+        )
+        x12_275_sulfa = f"ST*275*0001~BDS*XML*{len(sulfa_xml)}*{sulfa_xml}~SE*3*0001~"
+        meta_sulfa = compute_dataset_telemetry(X12Parser.parse(x12_275_sulfa), raw_x12=x12_275_sulfa)
+        alg_rule = [v for v in meta_sulfa["validations"] if v["rule_id"] == "CLIN-ALG-SEV"][0]
+        self.assertEqual(alg_rule["scope"], "RxNorm 10180")
+        self.assertIn("Sulfamethoxazole", alg_rule["check"])
+
+        # 4. 270 with zero EQ segments reports 0 / WARN (not fabricated 1 / PASS)
+        x12_270_empty = "ST*270*0001~BHT*0022*13*REF1*20260814*1200~SE*3*0001~"
+        meta_270 = compute_dataset_telemetry(X12Parser.parse(x12_270_empty), raw_x12=x12_270_empty)
+        eq_rule = [v for v in meta_270["validations"] if v["rule_id"] == "ELIG-270-EQ"][0]
+        self.assertEqual(eq_rule["observed"], "0 Service Inquiry")
+        self.assertEqual(eq_rule["status"], "WARN")
+
+        # 5. Neutral GTK_THEME falls through to COLORFGBG dark detection
+        with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita", "COLORFGBG": "15;0"}, clear=False):
+            self.assertEqual(detect_host_system_theme(refresh=True), "dark")
+
+    def test_packaging_subpackages_cli_and_skill_links(self):
+        from setuptools import find_packages
+
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pkgs = find_packages(where=project_root, include=["x12_parser", "x12_parser.*"])
+        self.assertIn("x12_parser.api", pkgs)
+        self.assertIn("x12_parser.ui", pkgs)
+        self.assertIn("x12_parser.manifests", pkgs)
+
+        # Port validation helper rejects invalid ports cleanly
+        self.assertEqual(_parse_port("8080"), 8080)
+        with self.assertRaises(Exception):
+            _parse_port("not-a-port")
+        with self.assertRaises(Exception):
+            _parse_port("70000")
+
+        # CLI creates missing parent dirs for -o and rejects directory inputs cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_json = os.path.join(tmpdir, "nested", "out.json")
+            res = subprocess.run(
+                [sys.executable, "-m", "x12_parser.cli", os.path.join(project_root, "sample_data", "sample_270_inquiry.x12"), "-o", out_json, "--compact"],
+                cwd=project_root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(os.path.isfile(out_json))
+            with open(out_json, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertNotIn("\n  ", content)
+
+            res_dir = subprocess.run(
+                [sys.executable, "-m", "x12_parser.cli", tmpdir],
+                cwd=project_root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(res_dir.returncode, 0)
+            self.assertIn("not a regular file", res_dir.stderr)
+
+        # Every relative Markdown link in SKILL.md resolves to an existing file
+        skill_dir = os.path.join(project_root, "skills", "x12-healthcare-parser")
+        with open(os.path.join(skill_dir, "SKILL.md"), "r", encoding="utf-8") as f:
+            skill_md = f.read()
+        links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", skill_md)
+        self.assertGreaterEqual(len(links), 5)
+        for rel in links:
+            self.assertTrue(os.path.exists(os.path.join(skill_dir, rel)), f"Broken SKILL.md link: {rel}")
 
 
 if __name__ == "__main__":

@@ -118,6 +118,38 @@ class TestCCDAExtraction(unittest.TestCase):
         meds = clinical.get("medications", [])
         self.assertEqual(meds[0]["rxnorm_code"], "314076")
 
+    def test_ccda_nested_problem_status_not_emitted_as_diagnosis(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <title>Problem Status Test</title>
+          <component><structuredBody><component><section>
+            <code code="11450-4" codeSystemName="LOINC"/>
+            <entry>
+              <act classCode="ACT" moodCode="EVN">
+                <entryRelationship typeCode="SUBJ">
+                  <observation classCode="OBS" moodCode="EVN">
+                    <templateId root="2.16.840.1.113883.10.20.22.4.4"/>
+                    <code code="64572001" displayName="Condition"/>
+                    <value xsi:type="CD" code="I10" codeSystemName="ICD-10-CM" displayName="Essential Hypertension"/>
+                    <entryRelationship typeCode="REFR">
+                      <observation classCode="OBS" moodCode="EVN">
+                        <templateId root="2.16.840.1.113883.10.20.22.4.6"/>
+                        <code code="33999-4" displayName="Status"/>
+                        <value xsi:type="CD" code="55561003" displayName="Active"/>
+                      </observation>
+                    </entryRelationship>
+                  </observation>
+                </entryRelationship>
+              </act>
+            </entry>
+          </section></component></structuredBody></component>
+        </ClinicalDocument>"""
+        parsed = CCDAParser(xml).parse()
+        problems = parsed["problems_and_diagnoses"]
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0]["code"], "I10")
+        self.assertEqual(problems[0]["status"], "Active")
+
 
 if __name__ == "__main__":
     unittest.main()

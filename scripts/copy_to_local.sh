@@ -1,11 +1,16 @@
+#!/usr/bin/env bash
 # Helper script to synchronize or archive the X12-to-JSON parser project files
 # using paths relative to the project root directory.
 set -euo pipefail
 
-SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
+CALLER_PWD="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/.."
 
 DEST_DIR="${1:-.}"
+if [ "$DEST_DIR" != "." ] && [[ "$DEST_DIR" != /* ]]; then
+    DEST_DIR="$CALLER_PWD/$DEST_DIR"
+fi
 
 if [ "$DEST_DIR" = "." ]; then
     echo "Project root verified at relative path: ."

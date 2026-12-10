@@ -64,8 +64,6 @@ class LoopBuilder:
         """
         Build loop hierarchy based on transaction type (e.g., 837, 835, 270, 271, 277, 275, 278).
         """
-        root = LoopNode("TRANSACTION", f"Transaction Set {tx_type}")
-        
         # Build HL (Hierarchical Level) index or state-machine loop grouping
         has_hl = any(s.segment_id == "HL" for s in segments)
         
@@ -119,21 +117,39 @@ class LoopBuilder:
                 continue
 
             if current_hl is not None:
-                current_hl["segments"].append(seg)
+                current_hl["segments"].append(seg.to_dict())
             else:
                 header_segments.append(seg)
 
-        # Build tree of HLs using parent_id
+        # Build tree of HLs using parent_id, breaking cycles so no loop vanishes
         hl_map: Dict[str, Dict[str, Any]] = {}
         root_hls: List[Dict[str, Any]] = []
 
         for hl in hl_nodes:
-            hl_map[str(hl["hl_id"])] = hl
+            hl_id_str = str(hl.get("hl_id", "")).strip()
+            if hl_id_str:
+                hl_map[hl_id_str] = hl
+
+        attached_parent: Dict[int, Dict[str, Any]] = {}
+
+        def _creates_cycle(parent: Dict[str, Any], child: Dict[str, Any]) -> bool:
+            cur: Optional[Dict[str, Any]] = parent
+            child_obj_id = id(child)
+            seen = {child_obj_id}
+            while cur is not None:
+                cur_id = id(cur)
+                if cur_id in seen:
+                    return True
+                seen.add(cur_id)
+                cur = attached_parent.get(cur_id)
+            return False
 
         for hl in hl_nodes:
             pid = str(hl.get("parent_id", "")).strip()
-            if pid and pid in hl_map:
-                hl_map[pid]["child_hls"].append(hl)
+            parent = hl_map.get(pid) if pid else None
+            if parent is not None and not _creates_cycle(parent, hl):
+                parent["child_hls"].append(hl)
+                attached_parent[id(hl)] = parent
             else:
                 root_hls.append(hl)
 

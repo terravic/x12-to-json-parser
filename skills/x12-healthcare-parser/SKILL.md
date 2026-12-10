@@ -16,7 +16,7 @@ This skill parses raw EDI X12 healthcare transactions (`837`, `835`, `270`, `271
 3. **Segmented Theme Selector**: Switches between Light (`#theme-btn-light`), Dark (`#theme-btn-dark`), and System (`#theme-btn-system`) preferences via `localStorage`, real-time `matchMedia('(prefers-color-scheme: dark)')`, and host desktop environment detection.
 4. **Live SSE Telemetry and Multi-Modal Visualization**: Includes a 2D quantitative financial and domain chart, loop concentration heatmap, SVG `Interactive Relationship Node Map`, 3D perspective `Structural Data Diagram`, and `/v1/events` Server-Sent Events streaming.
 
-For technical specifications, see [visual_dashboard_guide.md](skills/x12-healthcare-parser/references/visual_dashboard_guide.md).
+For technical specifications, see [visual_dashboard_guide.md](references/visual_dashboard_guide.md).
 
 ---
 
@@ -64,7 +64,7 @@ X12Parser.generate_dashboard(
 
 ## 4. Reference Files
 
-- **Dashboard Generator Script**: [generate_visual_dashboard.py](skills/x12-healthcare-parser/scripts/generate_visual_dashboard.py)
-- **Visual Dashboard Guide**: [visual_dashboard_guide.md](skills/x12-healthcare-parser/references/visual_dashboard_guide.md)
-- **EDI to JSON Mapping Specifications**: [x12_json_mapping_specs.md](skills/x12-healthcare-parser/references/x12_json_mapping_specs.md)
-- **Python Usage Example**: [parse_and_visualize_example.py](skills/x12-healthcare-parser/examples/parse_and_visualize_example.py)
+- **Dashboard Generator Script**: [generate_visual_dashboard.py](scripts/generate_visual_dashboard.py)
+- **Visual Dashboard Guide**: [visual_dashboard_guide.md](references/visual_dashboard_guide.md)
+- **EDI to JSON Mapping Specifications**: [x12_json_mapping_specs.md](references/x12_json_mapping_specs.md)
+- **Python Usage Example**: [parse_and_visualize_example.py](examples/parse_and_visualize_example.py)

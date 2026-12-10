@@ -8,13 +8,13 @@ This document defines the field-by-field and loop-by-loop mapping rules implemen
 
 | Segment | Position / Element | Semantic JSON Path | Loop / Context | Business Meaning |
 |:---|:---|:---|:---|:---|
-| **ISA** | ISA06 / ISA08 | `interchange_control_header.interchange_sender_id` / `interchange_receiver_id` | Envelope | Trading partner routing IDs (clearinghouse, payer, provider) |
-| **ISA** | ISA09 / ISA10 | `interchange_control_header.interchange_date` / `interchange_time` | Envelope | Timestamp of interchange generation |
-| **ISA** | ISA13 | `interchange_control_header.interchange_control_number` | Envelope | Unique 9-digit tracking identifier matched with IEA |
+| **ISA** | ISA06 / ISA08 | `interchange_header.fields.interchange_sender_id` / `interchange_receiver_id` | Envelope | Trading partner routing IDs (clearinghouse, payer, provider) |
+| **ISA** | ISA09 / ISA10 | `interchange_header.fields.interchange_date` / `interchange_time` | Envelope | Timestamp of interchange generation |
+| **ISA** | ISA13 | `interchange_header.fields.interchange_control_number` | Envelope | Unique 9-digit tracking identifier matched with IEA |
 | **GS** | GS01 / GS08 | `functional_groups[].functional_identifier_code` / `version` | Group | Identifies transaction family (`HC`=837, `HP`=835, `HR`=277, `HS`=270, `HB`=271, `HI`=278) |
 | **GS** | GS06 | `functional_groups[].group_control_number` | Group | Unique group sequence tracking number matched with GE |
 | **ST** | ST01 / ST02 | `transaction_sets[].transaction_type` / `transaction_set_control_number` | Set Header | Transaction identifier (`837`, `835`, `270`, `271`, `277`, `275`, `278`) |
-| **SE** | SE01 / SE02 | `transaction_sets[].transaction_trailer.number_of_included_segments` | Set Trailer | Integrity check comparing segment count and control number |
+| **SE** | SE01 / SE02 | `transaction_sets[].transaction_trailer.fields.number_of_included_segments` | Set Trailer | Integrity check comparing segment count and control number |
 
 ---
 
@@ -23,7 +23,7 @@ This document defines the field-by-field and loop-by-loop mapping rules implemen
 | Segment | Code Qualifier | Semantic JSON Path | Entity Role |
 |:---|:---|:---|:---|
 | **NM1** | `NM101 = '85'` | `parsed_transaction.billing_provider` | Billing Provider (Hospital, Clinic, Group) |
-| **NM1** | `NM101 = '82'` | `parsed_transaction.rendering_provider` | Rendering / Attending Physician |
+| **NM1** | `NM101 = '82'` | `parsed_transaction.claims[].rendering_provider` | Rendering / Attending Physician |
 | **NM1** | `NM101 = 'PR'` | `parsed_transaction.payer` | Payer / Health Plan |
 | **NM1** | `NM101 = 'IL'` | `parsed_transaction.subscriber` | Insured Subscriber / Policy Holder |
 | **NM1** | `NM101 = 'QC'` | `parsed_transaction.patient` | Patient (if dependent / distinct from subscriber) |
@@ -40,14 +40,14 @@ This document defines the field-by-field and loop-by-loop mapping rules implemen
 |:---|:---|:---|:---|
 | **CLM** | CLM01 | `claims[].claim_id` | Patient account or unique claim submitter identifier |
 | **CLM** | CLM02 | `claims[].total_claim_charge_amount` | Total billed dollar amount for claim |
-| **CLM** | CLM05-1 | `claims[].facility_code` | Place of Service / Facility Type Code (e.g. `11`=Office, `21`=Inpatient) |
+| **CLM** | CLM05-1 | `claims[].place_of_service.component_1` | Place of Service / Facility Type Code (e.g. `11`=Office, `21`=Inpatient) |
 | **DTP** | DTP01 = `472` | `claims[].dates.service_date` | Date of service or service date range (`YYYYMMDD` or `YYYYMMDD-YYYYMMDD`) |
 | **HI** | HI01-1 = `ABK` | `claims[].diagnoses[].code` | Principal ICD-10-CM diagnosis code (e.g., `I10`, `E11.9`) |
 | **HI** | HI02-1 = `ABF` | `claims[].diagnoses[].code` | Secondary / Other ICD-10-CM diagnosis code |
 | **LX** | LX01 | `claims[].service_lines[].line_number` | Sequential line counter (1, 2, 3...) |
-| **SV1** | SV101-2 | `claims[].service_lines[].procedure.procedure_code` | CPT or HCPCS procedure code (e.g., `99214`, `80053`) |
+| **SV1** | SV101-2 | `claims[].service_lines[].procedure.code` | CPT or HCPCS procedure code (e.g., `99214`, `80053`) |
 | **SV1** | SV102 | `claims[].service_lines[].charge_amount` | Billed line item dollar amount |
-| **SV1** | SV103 | `claims[].service_lines[].unit_count` | Number of service units / quantity billed |
+| **SV1** | SV104 | `claims[].service_lines[].unit_count` | Number of service units / quantity billed |
 
 ---
 

@@ -71,6 +71,16 @@ class TestDataIntegrity(unittest.TestCase):
         # Reassociation Trace
         self.assertEqual(tx["reassociation_trace"]["check_or_eft_trace_number"], "CHK78912345")
 
+        # N1 Payer and Payee (and N3/N4 addresses)
+        self.assertEqual(tx["payer"]["name"], "BLUE HORIZON HEALTH PLAN")
+        self.assertEqual(tx["payer"]["identification_code"], "BH999")
+        self.assertEqual(tx["payer"]["address"]["address_line_1"], "500 INSURANCE WAY")
+        self.assertEqual(tx["payer"]["geographic_location"]["city"], "NEW YORK")
+        self.assertEqual(tx["payee"]["name"], "METROPOLITAN MEDICAL CENTER")
+        self.assertEqual(tx["payee"]["identification_code"], "1234567890")
+        self.assertEqual(tx["payee"]["address"]["address_line_1"], "100 HEALTHCARE BLVD")
+        self.assertEqual(tx["payee"]["geographic_location"]["state"], "NY")
+
         # Claim payment CLP
         claims = tx["claims"]
         self.assertEqual(len(claims), 1)
@@ -139,6 +149,59 @@ class TestDataIntegrity(unittest.TestCase):
         event = events[0]
         self.assertEqual(event["review_results"][0]["approval_status"], "Approved")
         self.assertEqual(event["review_results"][0]["review_identification_number"], "AUTH-PA-2026-9901")
+
+    def test_837_multi_subscriber_and_invalid_numeric_tokens(self):
+        x12 = (
+            "ST*837*0001~"
+            "HL*1**20*1~NM1*85*2*METRO CLINIC*****XX*1111111111~"
+            "HL*2*1*22*0~NM1*IL*1*DOE*JANE****MI*MEM001~DMG*D8*19800101*F~"
+            "CLM*CLM-1*NOTANUM***11:B:1*Y*A*Y*Y*P~LX*1~SV1*HC:99213*BAD*UN*QTY*11**1~"
+            "HL*3*1*22*0~NM1*IL*1*SMITH*BOB****MI*MEM002~DMG*D8*19900202*M~"
+            "CLM*CLM-2*300.00***11:B:1*Y*A*Y*Y*P~LX*1~SV1*HC:99214*300.00*UN*1*11**1~"
+            "SE*14*0001~"
+        )
+        tx = X12Parser.parse(x12)["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertEqual(len(tx["subscribers"]), 2)
+        self.assertEqual(tx["subscribers"][0]["name_last_or_organization"], "DOE")
+        self.assertEqual(tx["subscribers"][1]["name_last_or_organization"], "SMITH")
+        self.assertEqual(tx["claims"][0]["total_claim_charge_amount"], 0.0)
+        self.assertEqual(tx["claims"][0]["service_lines"][0]["unit_count"], 1.0)
+        self.assertEqual(tx["claims"][1]["subscriber"]["name_last_or_organization"], "SMITH")
+
+    def test_278_event_service_provider_1p_preserves_requester(self):
+        x12 = (
+            "ST*278*0001~"
+            "HL*1**20*1~NM1*PR*2*PAYER ORG*****PI*P1~"
+            "HL*2*1*21*1~NM1*1P*2*REQUESTER CLINIC*****XX*1111111111~"
+            "HL*3*2*22*1~NM1*IL*1*DOE*JOHN****MI*M1~"
+            "HL*4*3*EV*0~UM*SC*I*1~NM1*1P*2*SURGERY CENTER*****XX*2222222222~"
+            "SE*11*0001~"
+        )
+        tx = X12Parser.parse(x12)["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertEqual(tx["requester"]["name_last_or_organization"], "REQUESTER CLINIC")
+        self.assertEqual(tx["events"][0]["service_provider"]["name_last_or_organization"], "SURGERY CENTER")
+
+    def test_835_plb_multiple_pairs_and_non_numeric_amounts(self):
+        x12 = (
+            "ST*835*0001~"
+            "BPR*I*BADAMT*C*ACH~"
+            "CLP*C1*1*BAD*100.00*BAD~"
+            "SVC*HC:99214*BAD*100.00**BAD~"
+            "PLB*1234567890*20260814*WO:1*-10.00*FB:2*25.50*L6:3*-5.00~"
+            "SE*6*0001~"
+        )
+        tx = X12Parser.parse(x12)["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertEqual(tx["financial_information"]["total_payment_amount"], 0.0)
+        self.assertEqual(len(tx["provider_adjustments"]), 3)
+        self.assertEqual(tx["provider_adjustments"][0]["adjustment_amount"], -10.0)
+        self.assertEqual(tx["provider_adjustments"][1]["adjustment_amount"], 25.5)
+        self.assertEqual(tx["provider_adjustments"][2]["adjustment_amount"], -5.0)
+
+    def test_271_non_numeric_benefit_amounts_do_not_crash(self):
+        x12 = "ST*271*0001~NM1*IL*1*DOE*JOHN~EB*C*IND*30*CI**27*TBD*N/A~SE*4*0001~"
+        tx = X12Parser.parse(x12)["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertIsNone(tx["eligibility_benefits"][0]["monetary_amount"])
+        self.assertIsNone(tx["eligibility_benefits"][0]["percent"])
 
 
 if __name__ == "__main__":

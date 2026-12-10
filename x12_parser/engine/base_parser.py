@@ -22,7 +22,7 @@ class X12Parser:
     """Master X12-to-JSON Parser."""
 
     def __init__(self, raw_content: str):
-        self.raw_content = raw_content.strip()
+        self.raw_content = raw_content.lstrip("\ufeff").strip()
         self.tokenizer = X12Tokenizer(self.raw_content)
         self.delimiters = self.tokenizer.delimiters
         self.raw_segments = self.tokenizer.tokenize()
@@ -85,6 +85,12 @@ class X12Parser:
         current_tx: Optional[Dict[str, Any]] = None
         current_tx_segments: List[ParsedSegment] = []
 
+        def _finalize_tx(tx: Dict[str, Any], tx_segs: List[ParsedSegment]) -> None:
+            tx_type_local = tx["transaction_type"]
+            tx["segments"] = [s.to_dict() for s in tx_segs]
+            tx["parsed_transaction"] = self._parse_transaction_payload(tx_type_local, tx_segs)
+            tx["hierarchical_loops"] = LoopBuilder.build_transaction_tree(tx_type_local, tx_segs)
+
         for seg in self.parsed_segments:
             seg_id = seg.segment_id
             f = seg.fields
@@ -93,9 +99,17 @@ class X12Parser:
                 interchange["interchange_header"] = seg.to_dict()
 
             elif seg_id == "IEA":
+                if current_tx is not None and current_tx_segments:
+                    _finalize_tx(current_tx, current_tx_segments)
+                    current_tx = None
+                    current_tx_segments = []
                 interchange["interchange_trailer"] = seg.to_dict()
 
             elif seg_id == "GS":
+                if current_tx is not None and current_tx_segments:
+                    _finalize_tx(current_tx, current_tx_segments)
+                    current_tx = None
+                    current_tx_segments = []
                 current_group = {
                     "functional_group_header": seg.to_dict(),
                     "functional_identifier_code": f.get("functional_identifier_code", ""),
@@ -110,11 +124,19 @@ class X12Parser:
                 interchange["summary"]["total_functional_groups_count"] += 1
 
             elif seg_id == "GE":
+                if current_tx is not None and current_tx_segments:
+                    _finalize_tx(current_tx, current_tx_segments)
+                    current_tx = None
+                    current_tx_segments = []
                 if current_group is not None:
                     current_group["functional_group_trailer"] = seg.to_dict()
                     current_group = None
 
             elif seg_id == "ST":
+                # Finalize any previous unclosed transaction before starting a new ST
+                if current_tx is not None and current_tx_segments:
+                    _finalize_tx(current_tx, current_tx_segments)
+
                 tx_type = f.get("transaction_set_identifier_code", "")
                 tx_ctrl = f.get("transaction_set_control_number", "")
                 tx_convention = f.get("implementation_convention_reference", "")
@@ -134,14 +156,18 @@ class X12Parser:
                 if current_group is not None:
                     current_group["transaction_sets"].append(current_tx)
                 else:
-                    # Isolated transaction set without GS
-                    if not interchange["functional_groups"]:
+                    # Isolated transaction set without an active GS group
+                    if (
+                        not interchange["functional_groups"]
+                        or interchange["functional_groups"][-1].get("functional_group_trailer")
+                    ):
                         temp_group = {
                             "functional_group_header": {},
                             "transaction_sets": [current_tx],
                             "functional_group_trailer": {},
                         }
                         interchange["functional_groups"].append(temp_group)
+                        interchange["summary"]["total_functional_groups_count"] += 1
                     else:
                         interchange["functional_groups"][-1]["transaction_sets"].append(current_tx)
 
@@ -151,13 +177,7 @@ class X12Parser:
                 if current_tx is not None:
                     current_tx_segments.append(seg)
                     current_tx["transaction_trailer"] = seg.to_dict()
-                    current_tx["segments"] = [s.to_dict() for s in current_tx_segments]
-
-                    # Parse transaction business logic
-                    tx_type = current_tx["transaction_type"]
-                    current_tx["parsed_transaction"] = self._parse_transaction_payload(tx_type, current_tx_segments)
-                    current_tx["hierarchical_loops"] = LoopBuilder.build_transaction_tree(tx_type, current_tx_segments)
-
+                    _finalize_tx(current_tx, current_tx_segments)
                     current_tx = None
                     current_tx_segments = []
 
@@ -167,10 +187,7 @@ class X12Parser:
 
         # If file ended without explicit SE (e.g. fragment), parse remaining segments
         if current_tx is not None and current_tx_segments:
-            tx_type = current_tx["transaction_type"]
-            current_tx["segments"] = [s.to_dict() for s in current_tx_segments]
-            current_tx["parsed_transaction"] = self._parse_transaction_payload(tx_type, current_tx_segments)
-            current_tx["hierarchical_loops"] = LoopBuilder.build_transaction_tree(tx_type, current_tx_segments)
+            _finalize_tx(current_tx, current_tx_segments)
 
         return interchange
 

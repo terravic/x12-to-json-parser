@@ -5,14 +5,23 @@ Extracts embedded C-CDA XML payloads from BDS/BIN segments and invokes
 the clinical CCDAParser to produce structured `attached_clinical_data`.
 """
 
-import base64
 import logging
-from typing import Dict, List, Any, Optional
+import re
+from typing import Dict, List, Any
 from ..engine.segment_parser import ParsedSegment
 from ..engine.dictionary import get_code_description
 from ..clinical_parsers.ccda_parser import CCDAParser
+from ._common import parse_dmg, parse_n3, parse_n4, parse_nm1
 
 logger = logging.getLogger(__name__)
+_LEADING_XML_RE = re.compile(r"\s*<")
+_ENTITY_ROLES = {
+    "41": "submitter",
+    "40": "receiver",
+    "QC": "patient",
+    "IL": "patient",
+    "03": "patient",
+}
 
 
 class Attachment275Parser:
@@ -39,95 +48,58 @@ class Attachment275Parser:
 
         for seg in segments:
             seg_id = seg.segment_id
-            f = seg.fields
+            fields = seg.fields
 
             if seg_id == "BGN":
                 result["beginning_segment"] = {
-                    "purpose_code": f.get("transaction_set_purpose_code", ""),
-                    "reference_identification": f.get("reference_identification", ""),
-                    "date": f.get("date", ""),
-                    "time": f.get("time", ""),
-                    "action_code": f.get("action_code", ""),
+                    "purpose_code": fields.get("transaction_set_purpose_code", ""),
+                    "reference_identification": fields.get("reference_identification", ""),
+                    "date": fields.get("date", ""),
+                    "time": fields.get("time", ""),
+                    "action_code": fields.get("action_code", ""),
                 }
 
             elif seg_id == "NM1":
-                entity_code = f.get("entity_identifier_code", "")
-                entity_info = {
-                    "entity_identifier_code": entity_code,
-                    "entity_type": "Person" if f.get("entity_type_qualifier") == "1" else "Non-Person/Organization",
-                    "name_last_or_organization": f.get("name_last_or_organization_name", ""),
-                    "name_first": f.get("name_first", ""),
-                    "name_middle": f.get("name_middle", ""),
-                    "identification_code_qualifier": f.get("identification_code_qualifier", ""),
-                    "identification_code": f.get("identification_code", ""),
-                }
+                role = _ENTITY_ROLES.get(fields.get("entity_identifier_code", ""))
+                if role is not None:
+                    result[role] = parse_nm1(fields)
+                    current_entity_loop = role
 
-                if entity_code == "41":  # Submitter
-                    result["submitter"] = entity_info
-                    current_entity_loop = "submitter"
-                elif entity_code == "40":  # Receiver
-                    result["receiver"] = entity_info
-                    current_entity_loop = "receiver"
-                elif entity_code in ("QC", "IL", "03"):  # Patient / Member
-                    result["patient"] = entity_info
-                    current_entity_loop = "patient"
+            elif seg_id == "N3" and current_entity_loop == "patient":
+                result["patient"]["address"] = parse_n3(fields)
 
-            elif seg_id == "N3":
-                addr = {"address_line_1": f.get("address_line_1", ""), "address_line_2": f.get("address_line_2", "")}
-                if current_entity_loop == "patient":
-                    result["patient"]["address"] = addr
+            elif seg_id == "N4" and current_entity_loop == "patient":
+                result["patient"]["geographic_location"] = parse_n4(fields)
 
-            elif seg_id == "N4":
-                geo = {"city": f.get("city_name", ""), "state": f.get("state_or_province_code", ""), "postal_code": f.get("postal_code", "")}
-                if current_entity_loop == "patient":
-                    result["patient"]["geographic_location"] = geo
-
-            elif seg_id == "DMG":
-                if current_entity_loop == "patient":
-                    result["patient"]["demographics"] = {
-                        "date_of_birth": f.get("date_of_birth", ""),
-                        "gender": f.get("gender_code", ""),
-                    }
+            elif seg_id == "DMG" and current_entity_loop == "patient":
+                result["patient"]["demographics"] = parse_dmg(fields)
 
             elif seg_id == "CAT":
-                struct_code = f.get("attachment_structure_code", "")
-                type_code = f.get("attachment_type_code", "")
-                ctrl_num = f.get("attachment_control_number", "")
+                type_code = fields.get("attachment_type_code", "")
                 result["attachment_metadata"] = {
-                    "attachment_structure_code": struct_code,
+                    "attachment_structure_code": fields.get("attachment_structure_code", ""),
                     "attachment_type_code": type_code,
                     "attachment_type_description": get_code_description("attachment_report_type_code", type_code) or "",
-                    "attachment_control_number": ctrl_num,
+                    "attachment_control_number": fields.get("attachment_control_number", ""),
                 }
 
             elif seg_id == "PID":
-                result["attachment_metadata"]["description"] = f.get("description", "") or f.get("product_description_code", "")
+                result["attachment_metadata"]["description"] = (
+                    fields.get("description", "") or fields.get("product_description_code", "")
+                )
 
-            elif seg_id == "BDS":
-                # BDS01: Filter ID / Encoding (e.g. 'XML', 'B64', 'NONE')
-                # BDS02: Binary Length
-                # BDS03: Binary Data Payload
-                filter_type = f.get("filter_id_code", "XML")
-                len_str = f.get("binary_data_length", "0")
+            elif seg_id in ("BDS", "BIN"):
+                len_str = fields.get("binary_data_length", "0")
                 payload_length = int(len_str) if len_str and str(len_str).isdigit() else 0
-                raw_payload = f.get("binary_data", "")
+                raw_payload = fields.get("binary_data", "")
+                filter_type = fields.get("filter_id_code", "XML") if seg_id == "BDS" else "BIN"
 
-            elif seg_id == "BIN":
-                # BIN01: Length
-                # BIN02: Data
-                len_str = f.get("binary_data_length", "0")
-                payload_length = int(len_str) if len_str and str(len_str).isdigit() else 0
-                raw_payload = f.get("binary_data", "")
-                filter_type = "BIN"
-
-        # Record payload metadata
         result["raw_payload_info"] = {
             "format": filter_type or "XML",
             "length_bytes": payload_length or len(raw_payload),
-            "is_base64": not raw_payload.strip().startswith("<") if raw_payload else False,
+            "is_base64": bool(raw_payload) and _LEADING_XML_RE.match(raw_payload) is None,
         }
 
-        # Parse C-CDA XML if payload present
         if raw_payload:
             try:
                 ccda_parser = CCDAParser(raw_payload)

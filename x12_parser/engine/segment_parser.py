@@ -5,14 +5,16 @@ Parses raw segments into structured JSON objects with human-readable keys,
 component sub-element handling, and standard value formatting.
 """
 
-from typing import Dict, List, Any, Optional, Union
+from typing import Dict, List, Any, Optional
 from .tokenizer import RawSegment, X12Delimiters
 from .dictionary import (
     get_segment_name,
-    get_element_name,
     get_code_description,
     SEGMENT_ELEMENT_MAP,
 )
+
+_BINARY_ELEMENT_POSITIONS = frozenset({("BDS", 3), ("BIN", 2)})
+_PROCEDURE_SEGMENTS = frozenset({"SVC", "SV1", "SV2", "SV3"})
 
 
 def safe_float(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
@@ -44,16 +46,24 @@ class ParsedSegment:
     def _parse_fields(self) -> None:
         """Map raw elements to semantic field names and parse components."""
         comp_sep = self.delimiters.component_separator
+        segment_id = self.segment_id
+        seg_map = SEGMENT_ELEMENT_MAP.get(segment_id.upper())
 
         for idx, elem_val in enumerate(self.raw_elements, start=1):
-            field_name = get_element_name(self.segment_id, idx)
-            parsed_val = self._parse_element_value(self.segment_id, idx, elem_val, comp_sep)
-            self.fields[field_name] = parsed_val
+            field_name = (
+                seg_map.get(idx, f"element_{idx:02d}")
+                if seg_map is not None
+                else f"element_{idx:02d}"
+            )
+            self.fields[field_name] = self._parse_element_value(
+                segment_id, idx, field_name, elem_val, comp_sep
+            )
 
     def _parse_element_value(
         self,
         segment_id: str,
         pos: int,
+        field_name: str,
         val: str,
         comp_sep: str,
     ) -> Any:
@@ -62,14 +72,12 @@ class ParsedSegment:
         if not val:
             return ""
 
-        # Special handling for BDS03 / BIN binary payloads: do not split by component separator
-        if (segment_id == "BDS" and pos == 3) or (segment_id == "BIN" and pos == 2):
+        # Do not split embedded BDS03 / BIN02 binary payloads on component separator
+        if (segment_id, pos) in _BINARY_ELEMENT_POSITIONS:
             return val
 
-        # Check for component composite (e.g., HC:99214:25)
         if comp_sep in val:
-            components = val.split(comp_sep)
-            return self._parse_composite(segment_id, pos, components)
+            return self._parse_composite(segment_id, pos, field_name, val, val.split(comp_sep))
 
         return val
 
@@ -77,53 +85,50 @@ class ParsedSegment:
         self,
         segment_id: str,
         pos: int,
+        field_name: str,
+        raw_val: str,
         components: List[str],
     ) -> Dict[str, Any]:
         """Convert composite data element parts into structured dict."""
-        field_name = get_element_name(segment_id, pos)
-        
-        # Medical Procedure Identifier (e.g. HC:99213:25)
-        if "procedure" in field_name or segment_id in ("SVC", "SV1", "SV2", "SV3"):
-            res: Dict[str, Any] = {
-                "qualifier": components[0] if len(components) > 0 else "",
-                "code": components[1] if len(components) > 1 else "",
+        if "procedure" in field_name or segment_id in _PROCEDURE_SEGMENTS:
+            procedure: Dict[str, Any] = {
+                "qualifier": components[0],
+                "code": components[1],
             }
             modifiers = [m for m in components[2:] if m]
             if modifiers:
-                res["modifiers"] = modifiers
-            res["raw"] = self.delimiters.component_separator.join(components)
-            return res
+                procedure["modifiers"] = modifiers
+            procedure["raw"] = raw_val
+            return procedure
 
-        # Diagnosis Code Information (HI segment)
         if segment_id == "HI":
-            res = {
-                "qualifier": components[0] if len(components) > 0 else "",
-                "code": components[1] if len(components) > 1 else "",
+            diagnosis: Dict[str, Any] = {
+                "qualifier": components[0],
+                "code": components[1],
             }
             if len(components) > 2 and components[2]:
-                res["present_on_admission"] = components[2]
-            res["raw"] = self.delimiters.component_separator.join(components)
-            return res
+                diagnosis["present_on_admission"] = components[2]
+            diagnosis["raw"] = raw_val
+            return diagnosis
 
-        # Claim status composite in STC segment
-        if segment_id == "STC" and ("status" in field_name or pos in (1, 10, 11)):
-            res = {
-                "category_code": components[0] if len(components) > 0 else "",
-                "status_code": components[1] if len(components) > 1 else "",
+        if segment_id == "STC" and pos in (1, 10, 11):
+            claim_status: Dict[str, Any] = {
+                "category_code": components[0],
+                "status_code": components[1],
                 "entity_identifier_code": components[2] if len(components) > 2 else "",
             }
             if len(components) > 3:
-                res["code_list_qualifier_code"] = components[3]
-            # Add descriptions
-            res["category_description"] = get_code_description("claim_status_category_code", res["category_code"]) or ""
-            res["raw"] = self.delimiters.component_separator.join(components)
-            return res
+                claim_status["code_list_qualifier_code"] = components[3]
+            claim_status["category_description"] = (
+                get_code_description("claim_status_category_code", claim_status["category_code"]) or ""
+            )
+            claim_status["raw"] = raw_val
+            return claim_status
 
-        # Generic composite
-        res = {"raw": self.delimiters.component_separator.join(components)}
+        generic: Dict[str, Any] = {"raw": raw_val}
         for i, comp in enumerate(components, start=1):
-            res[f"component_{i}"] = comp
-        return res
+            generic[f"component_{i}"] = comp
+        return generic
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.fields.get(key, default)

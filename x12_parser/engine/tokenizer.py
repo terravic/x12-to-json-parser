@@ -64,53 +64,33 @@ class X12Tokenizer:
         - Position 105: Segment terminator (e.g. '~' or '\n')
         """
         content_stripped = content.lstrip("\ufeff").strip()
-        if content_stripped.startswith("ISA") and len(content_stripped) >= 4:
-            elem_sep = content_stripped[3]
-            # Look for 106-character standard ISA or split
-            if len(content_stripped) >= 106:
-                rep_sep = content_stripped[82]
-                comp_sep = content_stripped[104]
-                seg_term = content_stripped[105]
-                # Combine CRLF terminator without merging LF + blank line into "\n\n"
-                if seg_term == "\r" and len(content_stripped) > 106 and content_stripped[106] == "\n":
-                    seg_term = "\r\n"
-                return X12Delimiters(
-                    element_separator=elem_sep,
-                    component_separator=comp_sep,
-                    segment_terminator=seg_term,
-                    repetition_separator=rep_sep,
-                )
-            else:
-                # Fallback delimiter search
-                idx = 4
-                parts = []
-                while idx < len(content_stripped) and len(parts) < 16:
-                    next_idx = content_stripped.find(elem_sep, idx)
-                    if next_idx == -1:
-                        parts.append(content_stripped[idx:])
-                        break
-                    parts.append(content_stripped[idx:next_idx])
-                    idx = next_idx + 1
-                comp_sep = ":"
-                seg_term = "~"
-                rep_sep = "^"
-                if len(parts) >= 16 and len(parts[15]) > 0:
-                    comp_sep = parts[15][0]
-                    if len(parts[15]) > 1:
-                        seg_term = parts[15][1]
-                return X12Delimiters(
-                    element_separator=elem_sep,
-                    component_separator=comp_sep,
-                    segment_terminator=seg_term,
-                    repetition_separator=rep_sep,
-                )
+        if not content_stripped.startswith("ISA") or len(content_stripped) < 4:
+            return X12Delimiters()
 
-        # Fallback defaults if no ISA (e.g. isolated transaction set)
+        elem_sep = content_stripped[3]
+        if len(content_stripped) >= 106:
+            seg_term = content_stripped[105]
+            # Combine CRLF terminator without merging LF + blank line into "\n\n"
+            if seg_term == "\r" and len(content_stripped) > 106 and content_stripped[106] == "\n":
+                seg_term = "\r\n"
+            return X12Delimiters(
+                element_separator=elem_sep,
+                component_separator=content_stripped[104],
+                segment_terminator=seg_term,
+                repetition_separator=content_stripped[82],
+            )
+
+        parts = content_stripped[4:].split(elem_sep, 16)
+        comp_sep = ":"
+        seg_term = "~"
+        if len(parts) >= 16 and parts[15]:
+            comp_sep = parts[15][0]
+            if len(parts[15]) > 1:
+                seg_term = parts[15][1]
         return X12Delimiters(
-            element_separator="*",
-            component_separator=":",
-            segment_terminator="~",
-            repetition_separator="^",
+            element_separator=elem_sep,
+            component_separator=comp_sep,
+            segment_terminator=seg_term,
         )
 
     def tokenize(self) -> List[RawSegment]:
@@ -119,14 +99,14 @@ class X12Tokenizer:
         seg_term = self.delimiters.segment_terminator
         elem_sep = self.delimiters.element_separator
 
-        # Handle special segment terminators (e.g. ~ followed by \n)
         raw = self.raw_content
         i = 0
         n = len(raw)
         seg_line = 1
+        bds_prefix = "BDS" + elem_sep
+        bin_prefix = "BIN" + elem_sep
 
         while i < n:
-            # Skip leading newlines/whitespace before segment start
             while i < n and raw[i] in "\r\n\t ":
                 if raw[i] == "\n":
                     seg_line += 1
@@ -134,76 +114,61 @@ class X12Tokenizer:
             if i >= n:
                 break
 
-            # Look ahead for segment ID
             seg_start = i
-            # Check if this is BDS or BIN segment
-            # BDS format: BDS*filter*length*payload~
-            # BIN format: BIN*length*payload~
-            prefix_check = raw[i:min(i+4, n)]
-            
-            if prefix_check.startswith("BDS" + elem_sep) or prefix_check.startswith("BIN" + elem_sep):
-                is_bds = prefix_check.startswith("BDS")
-                first_elem_end = raw.find(elem_sep, i)
-                seg_id = raw[i:first_elem_end]
+            # BDS format: BDS*filter*length*payload~ ; BIN format: BIN*length*payload~
+            prefix_check = raw[i:i + 4]
+            if prefix_check in (bds_prefix, bin_prefix):
+                seg_id = raw[i:i + 3]
                 elements: List[str] = []
-                curr_pos = first_elem_end + 1
+                curr_pos = i + 4
 
-                if is_bds:
-                    # BDS format: BDS*filter_id*length*payload
+                if seg_id == "BDS":
                     filter_end = raw.find(elem_sep, curr_pos)
                     if filter_end == -1:
-                        term_idx = raw.find(seg_term, curr_pos)
-                        if term_idx == -1:
-                            term_idx = n
-                        elements.append(raw[curr_pos:term_idx])
-                        i = min(term_idx + len(seg_term), n)
+                        val, i = self._read_until_terminator(raw, curr_pos, seg_term)
+                        elements.append(val)
                     else:
                         elements.append(raw[curr_pos:filter_end])
-                        curr_pos = filter_end + 1
-                        elements, i = self._consume_length_and_payload(raw, curr_pos, elements, seg_term, elem_sep)
+                        tail_elems, i = self._consume_length_and_payload(raw, filter_end + 1, seg_term, elem_sep)
+                        elements.extend(tail_elems)
                 else:
-                    # BIN format: BIN*length*payload
-                    elements, i = self._consume_length_and_payload(raw, curr_pos, elements, seg_term, elem_sep)
+                    elements, i = self._consume_length_and_payload(raw, curr_pos, seg_term, elem_sep)
 
                 raw_seg_text = raw[seg_start:i]
                 segments.append(RawSegment(
                     segment_id=seg_id,
                     elements=elements,
                     line_number=seg_line,
-                    raw_text=raw_seg_text.strip()
+                    raw_text=raw_seg_text.strip(),
                 ))
                 seg_line += raw_seg_text.count("\n")
                 continue
 
-            # Standard segment
-            term_pos = raw.find(seg_term, i)
-            if term_pos == -1:
-                seg_text = raw[i:]
-                i = n
-            else:
-                seg_text = raw[i:term_pos]
-                i = term_pos + len(seg_term)
-
+            seg_text, i = self._read_until_terminator(raw, i, seg_term)
             seg_text_clean = seg_text.strip("\r\n ")
             if not seg_text_clean:
                 continue
 
-            # Split segment into elements
             parts = seg_text_clean.split(elem_sep)
-            if not parts or not parts[0]:
+            if not parts[0]:
                 continue
 
-            seg_id = parts[0].strip()
-            elements = [p for p in parts[1:]]
-
             segments.append(RawSegment(
-                segment_id=seg_id,
-                elements=elements,
+                segment_id=parts[0].strip(),
+                elements=parts[1:],
                 line_number=seg_line,
-                raw_text=seg_text_clean
+                raw_text=seg_text_clean,
             ))
 
         return segments
+
+    @staticmethod
+    def _read_until_terminator(raw: str, start: int, seg_term: str) -> Tuple[str, int]:
+        """Return text from `start` up to `seg_term` (or EOF) and the index immediately after it."""
+        term_pos = raw.find(seg_term, start)
+        if term_pos == -1:
+            return raw[start:], len(raw)
+        return raw[start:term_pos], term_pos + len(seg_term)
 
     @staticmethod
     def _slice_payload_by_bytes(raw: str, start: int, byte_len: int) -> Optional[Tuple[str, int]]:
@@ -219,7 +184,15 @@ class X12Tokenizer:
         acc_bytes = 0
         pos = start
         while pos < n and acc_bytes < byte_len:
-            ch_bytes = len(raw[pos].encode("utf-8"))
+            cp = ord(raw[pos])
+            if cp < 0x80:
+                ch_bytes = 1
+            elif cp < 0x800:
+                ch_bytes = 2
+            elif cp < 0x10000:
+                ch_bytes = 3
+            else:
+                ch_bytes = 4
             if acc_bytes + ch_bytes > byte_len:
                 break
             acc_bytes += ch_bytes
@@ -232,7 +205,6 @@ class X12Tokenizer:
         self,
         raw: str,
         curr_pos: int,
-        elements: List[str],
         seg_term: str,
         elem_sep: str,
     ) -> Tuple[List[str], int]:
@@ -240,19 +212,14 @@ class X12Tokenizer:
         n = len(raw)
         len_end = raw.find(elem_sep, curr_pos)
         if len_end == -1:
-            term_idx = raw.find(seg_term, curr_pos)
-            if term_idx == -1:
-                term_idx = n
-            elements.append(raw[curr_pos:term_idx])
-            return elements, min(term_idx + len(seg_term), n)
+            val, next_i = self._read_until_terminator(raw, curr_pos, seg_term)
+            return [val], next_i
 
         len_str = raw[curr_pos:len_end]
-        elements.append(len_str)
         curr_pos = len_end + 1
 
-        payload_len: Optional[int] = None
         try:
-            payload_len = int(len_str.strip())
+            payload_len: Optional[int] = int(len_str.strip())
         except ValueError:
             payload_len = None
 
@@ -262,34 +229,27 @@ class X12Tokenizer:
                 payload, end_pos = byte_slice
                 # If byte-length stops before seg_term while char-length lands on seg_term, honor char-length
                 if (
-                    not raw[end_pos:].startswith(seg_term)
+                    not raw.startswith(seg_term, end_pos)
                     and curr_pos + payload_len <= n
-                    and raw[curr_pos + payload_len:].startswith(seg_term)
+                    and raw.startswith(seg_term, curr_pos + payload_len)
                 ):
-                    payload = raw[curr_pos:curr_pos + payload_len]
                     end_pos = curr_pos + payload_len
-                elements.append(payload)
+                    payload = raw[curr_pos:end_pos]
                 term_idx = raw.find(seg_term, end_pos)
                 next_i = term_idx + len(seg_term) if term_idx != -1 else n
-                return elements, next_i
+                return [len_str, payload], next_i
 
-        term_idx = self._find_payload_segment_end(raw, curr_pos, seg_term, elem_sep)
-        elements.append(raw[curr_pos:term_idx])
-        return elements, min(term_idx + len(seg_term), n)
+        term_idx = self._find_payload_segment_end(raw, curr_pos, seg_term)
+        return [len_str, raw[curr_pos:term_idx]], min(term_idx + len(seg_term), n)
 
-    def _find_payload_segment_end(self, raw: str, start_pos: int, seg_term: str, elem_sep: str) -> int:
+    def _find_payload_segment_end(self, raw: str, start_pos: int, seg_term: str) -> int:
         """Find the true segment terminator for embedded payload segments."""
-        # Check if closing XML tag is present
         xml_close = "</ClinicalDocument>"
         xml_idx = raw.find(xml_close, start_pos)
         if xml_idx != -1:
-            # Find next segment terminator after </ClinicalDocument>
             post_idx = raw.find(seg_term, xml_idx + len(xml_close))
             if post_idx != -1:
                 return post_idx
 
-        # Otherwise find standard segment terminator
         next_term = raw.find(seg_term, start_pos)
-        if next_term != -1:
-            return next_term
-        return len(raw)
+        return next_term if next_term != -1 else len(raw)

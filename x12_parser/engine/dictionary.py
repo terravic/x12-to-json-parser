@@ -5,7 +5,7 @@ Contains standardized definitions, segment specifications, element names,
 and human-readable key maps for healthcare EDI transactions (5010).
 """
 
-from typing import Dict, List, Optional, Any
+from typing import Dict, Optional
 
 # Map of standard segment names
 SEGMENT_NAMES: Dict[str, str] = {
@@ -692,11 +692,15 @@ def get_segment_name(segment_id: str) -> str:
 
 def get_element_name(segment_id: str, element_pos: int) -> str:
     """Return friendly name for a segment element position (1-based)."""
-    seg_map = SEGMENT_ELEMENT_MAP.get(segment_id.upper(), {})
-    return seg_map.get(element_pos, f"element_{element_pos:02d}")
+    seg_map = SEGMENT_ELEMENT_MAP.get(segment_id.upper())
+    if seg_map is not None:
+        return seg_map.get(element_pos, f"element_{element_pos:02d}")
+    return f"element_{element_pos:02d}"
 
 
 def get_code_description(category: str, code: str) -> Optional[str]:
     """Return human readable description for a code value."""
-    cat_map = CODE_DESCRIPTIONS.get(category, {})
+    cat_map = CODE_DESCRIPTIONS.get(category)
+    if cat_map is None:
+        return None
     return cat_map.get(str(code).strip())

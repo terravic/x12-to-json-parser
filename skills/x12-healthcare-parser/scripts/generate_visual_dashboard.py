@@ -13,12 +13,13 @@ import os
 import json
 import argparse
 
-# Add project root to sys.path
+# Allow running this skill script directly from a checkout without installing the package
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from x12_parser.cli import parse_x12_or_exit, read_x12_input
 from x12_parser.engine.base_parser import X12Parser
 
 
@@ -33,47 +34,24 @@ def main():
     parser.add_argument("-s", "--summary", action="store_true", help="Print summary of parsed transaction sets to stdout")
 
     args = parser.parse_args()
-
-    # Read raw content
-    if not args.input_file or args.input_file == "-":
-        if sys.stdin.isatty():
-            parser.print_help()
-            sys.exit(1)
-        raw_x12 = sys.stdin.read()
-        file_label = "EDI Transaction"
-    else:
-        if not os.path.isfile(args.input_file):
-            print(f"Error: Input file not found or is not a regular file: {args.input_file}", file=sys.stderr)
-            sys.exit(1)
-        with open(args.input_file, "r", encoding="utf-8", errors="replace") as f:
-            raw_x12 = f.read()
-        file_label = os.path.basename(args.input_file)
-
-    # Parse X12 data
-    try:
-        parsed_data = X12Parser.parse(raw_x12)
-    except Exception as e:
-        print(f"Error parsing X12 content: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    # Determine dashboard title
+    raw_x12 = read_x12_input(args.input_file, parser)
+    file_label = os.path.basename(args.input_file) if args.input_file and args.input_file != "-" else "EDI Transaction"
+    parsed_data = parse_x12_or_exit(raw_x12)
     title = args.title or f"Dashboard - {file_label}"
 
-    # Generate and save HTML Dashboard
     output_html = os.path.normpath(args.output)
     X12Parser.generate_dashboard(
         parsed_data,
         output_path=output_html,
         raw_x12=raw_x12,
-        title=title
+        title=title,
     )
 
-    # Optional JSON output
     if args.json_output:
         json_path = os.path.normpath(args.json_output)
         os.makedirs(os.path.dirname(json_path) or ".", exist_ok=True)
         with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(parsed_data, f, indent=2, default=str)
+            json.dump(parsed_data, f, indent=2)
         print(f"Structured JSON saved: {json_path}")
 
     # Summary

@@ -46,7 +46,6 @@ class LoopNode:
         res["segments"] = [s.to_dict() for s in self.segments]
 
         if self.sub_loops:
-            # Group subloops by loop_id or return as list
             res["sub_loops"] = [sub.to_dict() for sub in self.sub_loops]
 
         return res
@@ -64,13 +63,9 @@ class LoopBuilder:
         """
         Build loop hierarchy based on transaction type (e.g., 837, 835, 270, 271, 277, 275, 278).
         """
-        # Build HL (Hierarchical Level) index or state-machine loop grouping
-        has_hl = any(s.segment_id == "HL" for s in segments)
-        
-        if has_hl:
+        if any(s.segment_id == "HL" for s in segments):
             return cls._build_hl_hierarchy(tx_type, segments)
-        else:
-            return cls._build_non_hl_hierarchy(tx_type, segments)
+        return cls._build_non_hl_hierarchy(tx_type, segments)
 
     @classmethod
     def _build_hl_hierarchy(cls, tx_type: str, segments: List[ParsedSegment]) -> Dict[str, Any]:
@@ -89,10 +84,8 @@ class LoopBuilder:
                 header_segments.append(seg)
                 continue
 
-            if seg_id in ("SE",):
+            if seg_id == "SE":
                 in_trailer = True
-                trailer_segments.append(seg)
-                continue
 
             if in_trailer:
                 trailer_segments.append(seg)
@@ -124,32 +117,30 @@ class LoopBuilder:
         # Build tree of HLs using parent_id, breaking cycles so no loop vanishes
         hl_map: Dict[str, Dict[str, Any]] = {}
         root_hls: List[Dict[str, Any]] = []
-
         for hl in hl_nodes:
-            hl_id_str = str(hl.get("hl_id", "")).strip()
+            hl_id_str = str(hl["hl_id"]).strip()
             if hl_id_str:
                 hl_map[hl_id_str] = hl
 
-        attached_parent: Dict[int, Dict[str, Any]] = {}
+        uf_parent: Dict[int, int] = {}
 
-        def _creates_cycle(parent: Dict[str, Any], child: Dict[str, Any]) -> bool:
-            cur: Optional[Dict[str, Any]] = parent
-            child_obj_id = id(child)
-            seen = {child_obj_id}
-            while cur is not None:
-                cur_id = id(cur)
-                if cur_id in seen:
-                    return True
-                seen.add(cur_id)
-                cur = attached_parent.get(cur_id)
-            return False
+        def _find_root(node_id: int) -> int:
+            root = node_id
+            while root in uf_parent:
+                root = uf_parent[root]
+            while node_id != root:
+                nxt = uf_parent[node_id]
+                uf_parent[node_id] = root
+                node_id = nxt
+            return root
 
         for hl in hl_nodes:
-            pid = str(hl.get("parent_id", "")).strip()
-            parent = hl_map.get(pid) if pid else None
-            if parent is not None and not _creates_cycle(parent, hl):
+            parent_id = str(hl["parent_id"]).strip()
+            parent = hl_map.get(parent_id) if parent_id else None
+            hl_obj_id = id(hl)
+            if parent is not None and _find_root(id(parent)) != _find_root(hl_obj_id):
                 parent["child_hls"].append(hl)
-                attached_parent[id(hl)] = parent
+                uf_parent[hl_obj_id] = _find_root(id(parent))
             else:
                 root_hls.append(hl)
 
@@ -171,14 +162,6 @@ class LoopBuilder:
 
         for seg in segments:
             seg_id = seg.segment_id
-            
-            if seg_id in ("ST", "BPR", "TRN", "CUR", "REF", "DTM") and not current_claim_loop:
-                header_segments.append(seg)
-                continue
-
-            if seg_id in ("N1", "N3", "N4", "PER") and not current_claim_loop:
-                header_segments.append(seg)
-                continue
 
             # 835 Claim Loop trigger: CLP
             if seg_id == "CLP":

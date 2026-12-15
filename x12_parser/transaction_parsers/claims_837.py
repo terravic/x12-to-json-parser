@@ -5,6 +5,26 @@ X12 837 (Health Care Claim - Professional & Institutional) Parser.
 from typing import Dict, List, Any, Optional
 from ..engine.segment_parser import ParsedSegment, safe_float
 from ..engine.dictionary import get_code_description
+from ._common import parse_bht, parse_dmg, parse_n3, parse_n4, parse_nm1
+
+_HEADER_ENTITY_ROLES = {
+    "41": "submitter",
+    "40": "receiver",
+    "85": "billing_provider",
+    "IL": "subscriber",
+    "PR": "payer",
+    "QC": "patient",
+}
+_CLAIM_ENTITY_ROLES = {
+    "82": "rendering_provider",
+    "DN": "referring_provider",
+    "77": "service_facility",
+}
+_CLAIM_DATE_KEYS = {
+    "472": "service_date",
+    "435": "admission_date",
+    "096": "discharge_date",
+}
 
 
 class Claims837Parser:
@@ -34,114 +54,59 @@ class Claims837Parser:
 
         for seg in segments:
             seg_id = seg.segment_id
-            f = seg.fields
+            fields = seg.fields
 
             if seg_id == "BHT":
-                result["beginning_of_hierarchical_transaction"] = {
-                    "structure_code": f.get("hierarchical_structure_code", ""),
-                    "purpose_code": f.get("beginning_transaction_purpose_code", ""),
-                    "reference_identification": f.get("reference_identification", ""),
-                    "date": f.get("date", ""),
-                    "time": f.get("time", ""),
-                    "claim_encounter_identifier": f.get("reference_identification", ""),
-                }
+                bht = parse_bht(fields)
+                bht["claim_encounter_identifier"] = bht["reference_identification"]
+                result["beginning_of_hierarchical_transaction"] = bht
 
             elif seg_id == "HL":
                 # A new hierarchical loop (Loop 2000A/2000B/2000C) exits any active claim loop
                 current_claim = None
                 current_service_line = None
                 current_entity_obj = None
-                level_code = f.get("hierarchical_level_code", "")
-                if level_code in ("20", "22"):
+                if fields.get("hierarchical_level_code", "") in ("20", "22"):
                     current_patient = None
 
             elif seg_id == "NM1":
-                entity_code = f.get("entity_identifier_code", "")
-                entity_info = {
-                    "entity_identifier_code": entity_code,
-                    "entity_type": "Person" if f.get("entity_type_qualifier") == "1" else "Non-Person/Organization",
-                    "name_last_or_organization": f.get("name_last_or_organization_name", ""),
-                    "name_first": f.get("name_first", ""),
-                    "name_middle": f.get("name_middle", ""),
-                    "identification_code_qualifier": f.get("identification_code_qualifier", ""),
-                    "identification_code": f.get("identification_code", ""),
-                }
-
-                if not current_claim:
-                    if entity_code == "41":  # Submitter
-                        result["submitter"] = entity_info
-                        current_entity_loop = "submitter"
+                entity_code = fields.get("entity_identifier_code", "")
+                entity_info: Dict[str, Any] = parse_nm1(fields)
+                if current_claim is None:
+                    role = _HEADER_ENTITY_ROLES.get(entity_code)
+                    if role is not None:
+                        result[role] = entity_info
+                        current_entity_loop = role
                         current_entity_obj = entity_info
-                    elif entity_code == "40":  # Receiver
-                        result["receiver"] = entity_info
-                        current_entity_loop = "receiver"
-                        current_entity_obj = entity_info
-                    elif entity_code == "85":  # Billing Provider
-                        result["billing_provider"] = entity_info
-                        current_entity_loop = "billing_provider"
-                        current_entity_obj = entity_info
-                    elif entity_code == "IL":  # Subscriber
-                        result["subscriber"] = entity_info
-                        result["subscribers"].append(entity_info)
-                        current_subscriber = entity_info
-                        current_entity_loop = "subscriber"
-                        current_entity_obj = entity_info
-                    elif entity_code == "PR":  # Payer
-                        result["payer"] = entity_info
-                        current_entity_loop = "payer"
-                        current_entity_obj = entity_info
-                    elif entity_code == "QC":  # Patient
-                        result["patient"] = entity_info
-                        current_patient = entity_info
-                        current_entity_loop = "patient"
-                        current_entity_obj = entity_info
+                        if entity_code == "IL":
+                            result["subscribers"].append(entity_info)
+                            current_subscriber = entity_info
+                        elif entity_code == "QC":
+                            current_patient = entity_info
                 else:
-                    # Inside claim loop
-                    if entity_code == "82":  # Rendering Provider
-                        current_claim["rendering_provider"] = entity_info
-                        current_entity_obj = entity_info
-                    elif entity_code == "DN":  # Referring Provider
-                        current_claim["referring_provider"] = entity_info
-                        current_entity_obj = entity_info
-                    elif entity_code == "77":  # Service Facility Location
-                        current_claim["service_facility"] = entity_info
+                    role = _CLAIM_ENTITY_ROLES.get(entity_code)
+                    if role is not None:
+                        current_claim[role] = entity_info
                         current_entity_obj = entity_info
 
-            elif seg_id == "N3":
-                addr = {
-                    "address_line_1": f.get("address_line_1", ""),
-                    "address_line_2": f.get("address_line_2", ""),
-                }
-                if current_entity_obj is not None:
-                    current_entity_obj["address"] = addr
+            elif seg_id == "N3" and current_entity_obj is not None:
+                current_entity_obj["address"] = parse_n3(fields)
 
-            elif seg_id == "N4":
-                geo = {
-                    "city": f.get("city_name", ""),
-                    "state": f.get("state_or_province_code", ""),
-                    "postal_code": f.get("postal_code", ""),
-                }
-                if current_entity_obj is not None:
-                    current_entity_obj["geographic_location"] = geo
+            elif seg_id == "N4" and current_entity_obj is not None:
+                current_entity_obj["geographic_location"] = parse_n4(fields)
 
-            elif seg_id == "DMG":
-                dmg = {
-                    "date_of_birth": f.get("date_of_birth", ""),
-                    "gender": f.get("gender_code", ""),
-                }
-                if current_entity_loop in ("subscriber", "patient") and current_entity_obj is not None:
-                    current_entity_obj["demographics"] = dmg
+            elif seg_id == "DMG" and current_entity_loop in ("subscriber", "patient") and current_entity_obj is not None:
+                current_entity_obj["demographics"] = parse_dmg(fields)
 
             elif seg_id == "CLM":
-                charge_amt = f.get("total_claim_charge_amount", "0")
                 current_claim = {
-                    "claim_id": f.get("claim_submitters_identifier", ""),
-                    "total_claim_charge_amount": safe_float(charge_amt, 0.0),
-                    "claim_filing_indicator": f.get("claim_filing_indicator_code", ""),
-                    "place_of_service": f.get("health_care_service_location_information", ""),
-                    "signature_indicator": f.get("provider_or_supplier_signature_indicator", ""),
-                    "assignment_indicator": f.get("assignment_or_plan_participation_code", ""),
-                    "release_of_information": f.get("release_of_information_code", ""),
+                    "claim_id": fields.get("claim_submitters_identifier", ""),
+                    "total_claim_charge_amount": safe_float(fields.get("total_claim_charge_amount", "0"), 0.0),
+                    "claim_filing_indicator": fields.get("claim_filing_indicator_code", ""),
+                    "place_of_service": fields.get("health_care_service_location_information", ""),
+                    "signature_indicator": fields.get("provider_or_supplier_signature_indicator", ""),
+                    "assignment_indicator": fields.get("assignment_or_plan_participation_code", ""),
+                    "release_of_information": fields.get("release_of_information_code", ""),
                     "dates": {},
                     "diagnoses": [],
                     "attachments": [],
@@ -155,23 +120,17 @@ class Claims837Parser:
                 current_service_line = None
 
             elif seg_id == "DTP" and current_claim is not None:
-                qualifier = f.get("date_time_qualifier", "")
-                date_val = f.get("date_time_period", "")
+                qualifier = fields.get("date_time_qualifier", "")
+                date_val = fields.get("date_time_period", "")
                 if current_service_line is not None:
                     current_service_line["service_date"] = date_val
                     current_service_line["date_qualifier"] = qualifier
                 else:
-                    if qualifier == "472":
-                        current_claim["dates"]["service_date"] = date_val
-                    elif qualifier == "435":
-                        current_claim["dates"]["admission_date"] = date_val
-                    elif qualifier == "096":
-                        current_claim["dates"]["discharge_date"] = date_val
-                    else:
-                        current_claim["dates"][f"date_{qualifier}"] = date_val
+                    date_key = _CLAIM_DATE_KEYS.get(qualifier, f"date_{qualifier}")
+                    current_claim["dates"][date_key] = date_val
 
             elif seg_id == "HI" and current_claim is not None:
-                for elem_k, elem_v in f.items():
+                for elem_v in fields.values():
                     if isinstance(elem_v, dict) and elem_v.get("code"):
                         current_claim["diagnoses"].append({
                             "diagnosis_type": elem_v.get("qualifier", ""),
@@ -180,18 +139,19 @@ class Claims837Parser:
                         })
 
             elif seg_id == "PWK" and current_claim is not None:
-                pwk_type = f.get("attachment_report_type_code", "")
+                pwk_type = fields.get("attachment_report_type_code", "")
+                transmission_code = fields.get("attachment_transmission_code", "")
                 current_claim["attachments"].append({
                     "report_type_code": pwk_type,
                     "report_type_description": get_code_description("attachment_report_type_code", pwk_type) or "",
-                    "transmission_code": f.get("attachment_transmission_code", ""),
-                    "transmission_description": get_code_description("attachment_transmission_code", f.get("attachment_transmission_code", "")) or "",
-                    "attachment_control_number": f.get("attachment_control_number", ""),
+                    "transmission_code": transmission_code,
+                    "transmission_description": get_code_description("attachment_transmission_code", transmission_code) or "",
+                    "attachment_control_number": fields.get("attachment_control_number", ""),
                 })
 
             elif seg_id == "LX" and current_claim is not None:
                 current_service_line = {
-                    "line_number": f.get("assigned_number", str(len(current_claim["service_lines"]) + 1)),
+                    "line_number": fields.get("assigned_number", str(len(current_claim["service_lines"]) + 1)),
                     "procedure": {},
                     "charge_amount": 0.0,
                     "unit_count": 1.0,
@@ -200,15 +160,12 @@ class Claims837Parser:
                 current_claim["service_lines"].append(current_service_line)
 
             elif seg_id in ("SV1", "SV2") and current_service_line is not None:
-                proc = f.get("composite_medical_procedure_identifier", {})
-                charge = f.get("line_item_charge_amount", "0")
-                units = f.get("service_unit_count", "1")
-                current_service_line["procedure"] = proc
-                current_service_line["charge_amount"] = safe_float(charge, 0.0)
-                current_service_line["unit_count"] = safe_float(units, 1.0)
+                current_service_line["procedure"] = fields.get("composite_medical_procedure_identifier", {})
+                current_service_line["charge_amount"] = safe_float(fields.get("line_item_charge_amount", "0"), 0.0)
+                current_service_line["unit_count"] = safe_float(fields.get("service_unit_count", "1"), 1.0)
                 if seg_id == "SV1":
-                    current_service_line["place_of_service"] = f.get("place_of_service_code", "")
-                elif seg_id == "SV2":
-                    current_service_line["revenue_code"] = f.get("revenue_code", "")
+                    current_service_line["place_of_service"] = fields.get("place_of_service_code", "")
+                else:
+                    current_service_line["revenue_code"] = fields.get("revenue_code", "")
 
         return result

@@ -13,21 +13,92 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
+from ..engine.segment_parser import safe_float
 
+_SYSTEM_THEME_LOCK = threading.Lock()
 _CACHED_SYSTEM_THEME: Optional[str] = None
+_SAMPLE_CACHE_LOCK = threading.Lock()
+_SAMPLE_CACHE_KEY: Optional[Tuple[Tuple[str, int, int], ...]] = None
+_SAMPLE_CACHE_DATA: List[Dict[str, Any]] = []
+_HTML_JSON_TRANS = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 
 
-def _safe_float(value: Any, default: float = 0.0) -> float:
-    if value is None or value == "":
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+def _probe_host_system_theme() -> Optional[str]:
+    gtk_theme = os.environ.get("GTK_THEME", "")
+    if gtk_theme:
+        low = gtk_theme.lower()
+        if "dark" in low:
+            return "dark"
+        if "light" in low:
+            return "light"
+
+    color_fgbg = os.environ.get("COLORFGBG", "")
+    if ";" in color_fgbg:
+        bg_code = color_fgbg.rsplit(";", 1)[-1].strip()
+        if bg_code.isdigit():
+            return "dark" if int(bg_code) < 7 else "light"
+
+    if sys.platform.startswith("linux"):
+        for prop in ("color-scheme", "gtk-theme"):
+            try:
+                res = subprocess.run(
+                    ["gsettings", "get", "org.gnome.desktop.interface", prop],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+            except FileNotFoundError:
+                break
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode != 0:
+                continue
+            out = res.stdout.strip().lower()
+            if "dark" in out:
+                return "dark"
+            if prop == "color-scheme" and ("light" in out or "default" in out):
+                return "light"
+
+        kde_path = os.path.expanduser("~/.config/kdeglobals")
+        try:
+            with open(kde_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.strip().startswith("ColorScheme=") and "dark" in line.lower():
+                        return "dark"
+        except OSError:
+            pass
+        return None
+
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            return "dark" if res.returncode == 0 and "dark" in res.stdout.lower() else "light"
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore[import-not-found]
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "dark" if val == 0 else "light"
+        except OSError:
+            return None
+
+    return None
 
 
 def detect_host_system_theme(refresh: bool = False) -> str:
@@ -37,83 +108,15 @@ def detect_host_system_theme(refresh: bool = False) -> str:
     Returns 'dark' or 'light'.
     """
     global _CACHED_SYSTEM_THEME
-    if _CACHED_SYSTEM_THEME is not None and not refresh:
-        return _CACHED_SYSTEM_THEME
-
-    resolved: Optional[str] = None
-    try:
-        gtk_theme = os.environ.get("GTK_THEME", "")
-        color_fgbg = os.environ.get("COLORFGBG", "")
-        if gtk_theme:
-            low = gtk_theme.lower()
-            if "dark" in low:
-                resolved = "dark"
-            elif "light" in low:
-                resolved = "light"
-
-        if resolved is None and color_fgbg and ";" in color_fgbg:
-            bg_code = color_fgbg.rsplit(";", 1)[-1].strip()
-            if bg_code.isdigit():
-                resolved = "dark" if int(bg_code) < 7 else "light"
-
-        if resolved is None and sys.platform.startswith("linux"):
-            for prop in ("color-scheme", "gtk-theme"):
-                try:
-                    res = subprocess.run(
-                        ["gsettings", "get", "org.gnome.desktop.interface", prop],
-                        capture_output=True,
-                        text=True,
-                        timeout=1.5,
-                    )
-                    if res.returncode == 0:
-                        out = res.stdout.strip().lower()
-                        if "dark" in out:
-                            resolved = "dark"
-                            break
-                        if prop == "color-scheme" and ("light" in out or "default" in out):
-                            resolved = "light"
-                            break
-                except (OSError, subprocess.SubprocessError):
-                    pass
-
-            if resolved is None:
-                kde_path = os.path.expanduser("~/.config/kdeglobals")
-                if os.path.isfile(kde_path):
-                    with open(kde_path, "r", encoding="utf-8", errors="ignore") as f:
-                        for line in f:
-                            if line.strip().startswith("ColorScheme=") and "dark" in line.lower():
-                                resolved = "dark"
-                                break
-
-        if resolved is None and sys.platform == "darwin":
-            try:
-                res = subprocess.run(
-                    ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                )
-                resolved = "dark" if res.returncode == 0 and "dark" in res.stdout.lower() else "light"
-            except (OSError, subprocess.SubprocessError):
-                pass
-
-        if resolved is None and sys.platform == "win32":
-            try:
-                import winreg  # type: ignore[import-not-found]
-                with winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                ) as key:
-                    val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                    resolved = "dark" if val == 0 else "light"
-            except OSError:
-                pass
-    except Exception:
-        pass
-
-    detected = resolved or "light"
-    _CACHED_SYSTEM_THEME = detected
-    return detected
+    with _SYSTEM_THEME_LOCK:
+        if _CACHED_SYSTEM_THEME is not None and not refresh:
+            return _CACHED_SYSTEM_THEME
+        try:
+            detected = _probe_host_system_theme() or "light"
+        except Exception:
+            detected = "light"
+        _CACHED_SYSTEM_THEME = detected
+        return detected
 
 
 TX_LABELS: Dict[str, str] = {
@@ -137,18 +140,21 @@ LOOP_STRATA = [
 ]
 
 
+_SEGMENT_STRATUM: Dict[str, str] = {
+    seg_id: stratum
+    for stratum, seg_ids in (
+        ("Envelope", ("ISA", "GS", "ST", "SE", "GE", "IEA")),
+        ("Header", ("BHT", "BPR", "TRN", "BGN", "DTM", "CUR")),
+        ("Loop 1000/2000", ("HL", "PRV", "SBR", "PAT", "INS")),
+        ("Loop 2010 Entities", ("NM1", "N1", "N3", "N4", "PER", "DMG", "REF")),
+        ("Loop 2300/2100 Core", ("CLM", "CLP", "HI", "DTP", "EB", "EQ", "UM", "HCR", "STC", "PLB")),
+    )
+    for seg_id in seg_ids
+}
+
+
 def _classify_segment_stratum(seg_id: str) -> str:
-    if seg_id in ("ISA", "GS", "ST", "SE", "GE", "IEA"):
-        return "Envelope"
-    if seg_id in ("BHT", "BPR", "TRN", "BGN", "DTM", "CUR"):
-        return "Header"
-    if seg_id in ("HL", "PRV", "SBR", "PAT", "INS"):
-        return "Loop 1000/2000"
-    if seg_id in ("NM1", "N1", "N3", "N4", "PER", "DMG", "REF"):
-        return "Loop 2010 Entities"
-    if seg_id in ("CLM", "CLP", "HI", "DTP", "EB", "EQ", "UM", "HCR", "STC", "PLB"):
-        return "Loop 2300/2100 Core"
-    return "Loop 2400/Clinical"
+    return _SEGMENT_STRATUM.get(seg_id, "Loop 2400/Clinical")
 
 
 def compute_dataset_telemetry(
@@ -163,7 +169,7 @@ def compute_dataset_telemetry(
     """
     raw_bytes = raw_x12.encode("utf-8") if raw_x12 else json.dumps(parsed_data, default=str).encode("utf-8")
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-    line_count = len([ln for ln in raw_x12.splitlines() if ln.strip()]) if raw_x12 else 0
+    line_count = sum(1 for ln in raw_x12.splitlines() if ln and not ln.isspace()) if raw_x12 else 0
 
     isa_fields = (parsed_data.get("interchange_header") or {}).get("fields") or {}
     iea_fields = (parsed_data.get("interchange_trailer") or {}).get("fields") or {}
@@ -201,55 +207,43 @@ def compute_dataset_telemetry(
 
     isa_ctrl = str(isa_fields.get("interchange_control_number", "")).strip()
     iea_ctrl = str(iea_fields.get("interchange_control_number", "")).strip()
-    if isa_ctrl and iea_ctrl:
-        matched = isa_ctrl == iea_ctrl
-        validations.append({
-            "rule_id": "X12-ENV-01",
-            "scope": "ISA13 / IEA02",
-            "check": "Interchange Control Number Parity",
-            "expected": isa_ctrl,
-            "observed": iea_ctrl,
-            "status": "PASS" if matched else "ERROR",
-        })
-
     gs_ctrl = str(gs_fields.get("group_control_number", first_group.get("group_control_number", ""))).strip()
     ge_ctrl = str(ge_fields.get("group_control_number", "")).strip()
-    if gs_ctrl and ge_ctrl:
-        matched = gs_ctrl == ge_ctrl
-        validations.append({
-            "rule_id": "X12-ENV-02",
-            "scope": "GS06 / GE02",
-            "check": "Functional Group Control Parity",
-            "expected": gs_ctrl,
-            "observed": ge_ctrl,
-            "status": "PASS" if matched else "ERROR",
-        })
-
     st_ctrl = str(st_fields.get("transaction_set_control_number", first_tx.get("transaction_set_control_number", ""))).strip()
     se_ctrl = str(se_fields.get("transaction_set_control_number", "")).strip()
-    if st_ctrl and se_ctrl:
-        matched = st_ctrl == se_ctrl
-        validations.append({
-            "rule_id": "X12-ENV-03",
-            "scope": "ST02 / SE02",
-            "check": "Transaction Set Control Parity",
-            "expected": st_ctrl,
-            "observed": se_ctrl,
-            "status": "PASS" if matched else "ERROR",
-        })
+    for rule_id, scope, check, expected, observed in (
+        ("X12-ENV-01", "ISA13 / IEA02", "Interchange Control Number Parity", isa_ctrl, iea_ctrl),
+        ("X12-ENV-02", "GS06 / GE02", "Functional Group Control Parity", gs_ctrl, ge_ctrl),
+        ("X12-ENV-03", "ST02 / SE02", "Transaction Set Control Parity", st_ctrl, se_ctrl),
+    ):
+        if expected and observed:
+            validations.append({
+                "rule_id": rule_id,
+                "scope": scope,
+                "check": check,
+                "expected": expected,
+                "observed": observed,
+                "status": "PASS" if expected == observed else "ERROR",
+            })
 
     se_count_decl = str(se_fields.get("number_of_included_segments", "")).strip()
     se_count_obs = len(tx_segments)
     if se_count_decl.isdigit() and se_count_obs > 0:
         decl_int = int(se_count_decl)
         diff = abs(decl_int - se_count_obs)
+        if diff == 0:
+            count_status = "PASS"
+        elif diff <= 3:
+            count_status = "WARN"
+        else:
+            count_status = "ERROR"
         validations.append({
             "rule_id": "X12-SEG-04",
             "scope": "SE01 Count",
             "check": "Transaction Segment Count Audit",
             "expected": f"{decl_int} segs",
             "observed": f"{se_count_obs} segs",
-            "status": "PASS" if diff == 0 else ("WARN" if diff <= 3 else "ERROR"),
+            "status": count_status,
         })
 
     # Financial & Domain Specific Metrics & Validations
@@ -262,9 +256,9 @@ def compute_dataset_telemetry(
     if tx_type == "837":
         claims = parsed_tx.get("claims") or []
         for c in claims:
-            clm_amt = _safe_float(c.get("total_claim_charge_amount"))
+            clm_amt = safe_float(c.get("total_claim_charge_amount"))
             billed_total += clm_amt
-            line_sum = sum(_safe_float(sl.get("charge_amount")) for sl in (c.get("service_lines") or []))
+            line_sum = sum(safe_float(sl.get("charge_amount")) for sl in (c.get("service_lines") or []))
             balanced = abs(clm_amt - line_sum) < 0.01
             validations.append({
                 "rule_id": "HIPAA-837-BAL",
@@ -277,14 +271,14 @@ def compute_dataset_telemetry(
 
     elif tx_type == "835":
         fin = parsed_tx.get("financial_information") or {}
-        paid_total = _safe_float(fin.get("total_payment_amount"))
+        paid_total = safe_float(fin.get("total_payment_amount"))
         for c in parsed_tx.get("claims") or []:
-            c_billed = _safe_float(c.get("total_claim_charge_amount"))
-            c_paid = _safe_float(c.get("claim_payment_amount"))
-            c_pat = _safe_float(c.get("patient_responsibility_amount"))
+            c_billed = safe_float(c.get("total_claim_charge_amount"))
+            c_paid = safe_float(c.get("claim_payment_amount"))
+            c_pat = safe_float(c.get("patient_responsibility_amount"))
             billed_total += c_billed
             patient_resp_total += c_pat
-            c_adj = sum(_safe_float(a.get("adjustment_amount")) for a in (c.get("adjustments") or []))
+            c_adj = sum(safe_float(a.get("adjustment_amount")) for a in (c.get("adjustments") or []))
             adjustment_total += c_adj
             reconciled = abs(c_billed - (c_paid + c_adj)) < 0.01
             validations.append({
@@ -299,13 +293,13 @@ def compute_dataset_telemetry(
     elif tx_type == "277":
         req_att = parsed_tx.get("required_attachments") or []
         for a in req_att:
-            pended_exposure += _safe_float(a.get("submitted_charges") or a.get("claim_charge_amount"))
+            pended_exposure += safe_float(a.get("submitted_charges") or a.get("claim_charge_amount"))
         if pended_exposure == 0.0:
             for cs in parsed_tx.get("claim_statuses") or []:
                 for stc in cs.get("status_information") or []:
                     cat = (stc.get("status_composite") or {}).get("category_code", "")
                     if str(cat).startswith("R") or stc.get("action_code") == "A4":
-                        pended_exposure += _safe_float(stc.get("total_submitted_charges"))
+                        pended_exposure += safe_float(stc.get("total_submitted_charges"))
         if req_att:
             a0 = req_att[0]
             validations.append({
@@ -379,7 +373,7 @@ def compute_dataset_telemetry(
         events = parsed_tx.get("events") or []
         for ev in events:
             for sv in ev.get("services") or []:
-                billed_total += _safe_float(sv.get("charge_amount"))
+                billed_total += safe_float(sv.get("charge_amount"))
             revs = ev.get("review_results") or []
             approved = any(r.get("action_code") == "A1" for r in revs)
             auth_num = revs[0].get("review_identification_number", "AUTH") if revs else "PENDING"
@@ -393,14 +387,7 @@ def compute_dataset_telemetry(
             })
 
     statuses = {v["status"] for v in validations}
-    if "ERROR" in statuses:
-        overall_status = "ERROR"
-    elif "ALERT" in statuses:
-        overall_status = "ALERT"
-    elif "WARN" in statuses:
-        overall_status = "WARN"
-    else:
-        overall_status = "PASS"
+    overall_status = next((lvl for lvl in ("ERROR", "ALERT", "WARN") if lvl in statuses), "PASS")
 
     return {
         "filename": os.path.basename(source_path),
@@ -427,19 +414,32 @@ def compute_dataset_telemetry(
     }
 
 
-def _load_workspace_sample_datasets() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _load_workspace_sample_datasets() -> List[Dict[str, Any]]:
     """
     Parse all empirical .x12 sample files from sample_data/ in the active workspace
     to populate cross-transaction charts, provenance citations, and dataset switching.
     """
+    global _SAMPLE_CACHE_KEY, _SAMPLE_CACHE_DATA
     from ..engine.base_parser import X12Parser
 
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     sample_dir = os.path.join(project_root, "sample_data")
-    if not os.path.isdir(sample_dir):
-        return [], []
+    snapshot: List[Tuple[str, int, int]] = []
+    try:
+        with os.scandir(sample_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".x12") and entry.is_file():
+                    st = entry.stat()
+                    snapshot.append((entry.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return []
 
-    preferred_order = [
+    cache_key = tuple(sorted(snapshot))
+    with _SAMPLE_CACHE_LOCK:
+        if _SAMPLE_CACHE_KEY == cache_key:
+            return list(_SAMPLE_CACHE_DATA)
+
+    preferred_order = (
         "sample_837_claim.x12",
         "sample_835_remittance.x12",
         "sample_277_request.x12",
@@ -447,15 +447,11 @@ def _load_workspace_sample_datasets() -> Tuple[List[Dict[str, Any]], List[Dict[s
         "sample_271_response.x12",
         "sample_278_prior_auth.x12",
         "sample_270_inquiry.x12",
-    ]
-    present_files = [f for f in os.listdir(sample_dir) if f.endswith(".x12")]
-    ordered_files = [f for f in preferred_order if f in present_files] + sorted(
-        [f for f in present_files if f not in preferred_order]
     )
+    present_files = {name for name, _, _ in snapshot}
+    ordered_files = [f for f in preferred_order if f in present_files] + sorted(present_files - set(preferred_order))
 
     datasets: List[Dict[str, Any]] = []
-    telemetry_events: List[Dict[str, Any]] = []
-
     for idx, fname in enumerate(ordered_files):
         fpath = os.path.join(sample_dir, fname)
         rel_path = os.path.relpath(fpath, project_root).replace("\\", "/")
@@ -466,27 +462,19 @@ def _load_workspace_sample_datasets() -> Tuple[List[Dict[str, Any]], List[Dict[s
             parsed = X12Parser.parse(raw_text)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             meta = compute_dataset_telemetry(parsed, raw_x12=raw_text, source_path=rel_path, parse_ms=elapsed_ms)
-            ds_id = f"ws_{meta['tx_type']}_{idx}"
             datasets.append({
-                "id": ds_id,
+                "id": f"ws_{meta['tx_type']}_{idx}",
                 "meta": meta,
                 "parsed_data": parsed,
                 "raw_x12": raw_text,
             })
-            telemetry_events.append({
-                "seq": idx + 1,
-                "source": rel_path,
-                "tx_type": meta["tx_type"],
-                "segments": (parsed.get("summary") or {}).get("total_segments_count", 0),
-                "bytes": meta["byte_size"],
-                "parse_ms": meta["parse_ms"],
-                "sha256": meta["sha256"],
-                "status": meta["validation_status"],
-            })
         except Exception:
             continue
 
-    return datasets, telemetry_events
+    with _SAMPLE_CACHE_LOCK:
+        _SAMPLE_CACHE_KEY = cache_key
+        _SAMPLE_CACHE_DATA = datasets
+        return list(datasets)
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -1518,7 +1506,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <p class="pane-subtitle" id="mol3dSubtitle">3D X12 spatial loop topology &amp; C-CDA RxNorm pharmacophore conformers</p>
             </div>
             <div class="pane-actions">
-              <select id="molModelSelect" class="ctrl-select" style="height:26px;font-size:0.71rem;padding:0 8px" title="Select 3D Structural Lattice or C-CDA Conformer" onchange="set3dModel(this.value, true)">
+              <select id="molModelSelect" class="ctrl-select" style="height:26px;font-size:0.71rem;padding:0 8px" title="Select 3D Structural Lattice or C-CDA Conformer" onchange="set3dModel(this.value)">
                 <option value="x12_lattice">Active X12 Spatial Loop Lattice</option>
                 <option value="lisinopril">RxNorm 314076: Lisinopril 20mg (Active Med)</option>
                 <option value="penicillin">RxNorm 70618: Penicillin G (Severe Allergy)</option>
@@ -1865,9 +1853,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let CURRENT_RAW_EDI = CURRENT_DATASET.raw_x12;
 
     let ALL_SEGMENTS = [];
-    let FILTERED_SEGMENTS = [];
     let SELECTED_SEG_INDEX = 0;
-    let ACTIVE_TAB = 'studio';
     let CHART_MODE = 'active';
     let CHART_HIT_BOXES = [];
     let PENDING_UPLOAD_FILENAME = '';
@@ -1937,7 +1923,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return THEME_TOKENS[eff];
     }
 
-    function applyThemeMode(mode, persist = true) {
+    function applyThemeMode(mode, persist = true, rerender = true) {
       CURRENT_THEME_MODE = ['light', 'dark', 'system'].includes(mode) ? mode : 'system';
       if (persist) {
         try { localStorage.setItem(STORAGE_KEY_THEME, CURRENT_THEME_MODE); } catch (_) {}
@@ -1958,6 +1944,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
 
+      if (!rerender) return;
       // Re-render theme-aware visualizations without resetting camera, pan/zoom, or scroll
       renderFinancialChart();
       renderHeatmapMatrix();
@@ -2084,8 +2071,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       renderFinancialChart();
       renderHeatmapMatrix();
-      renderRelationshipNodeMap(!preserveSelection);
-      buildX12LatticeModel();
+      const graph = buildGraphNodesAndEdges(CURRENT_DATA, meta);
+      renderRelationshipNodeMap(!preserveSelection, graph);
+      buildX12LatticeModel(graph);
       sync3dLegendAndSubtitle();
       request3dRender();
     }
@@ -2709,8 +2697,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const firstClaim = (tx.claims || [])[0] || {};
       const firstSub = (tx.subscribers || [])[0] || null;
       return {
-        payer: pickEntity(tx.payer, tx.information_source, tx.utilization_management_organization, findN1SegmentEntity('PR'), tx.receiver),
-        provider: pickEntity(tx.billing_provider, tx.payee, findN1SegmentEntity('PE'), tx.service_provider, firstClaim.service_provider, tx.requester, tx.information_receiver, tx.submitter),
+        payer: pickEntity(tx.payer, tx.information_source, tx.utilization_management_organization) || pickEntity(findN1SegmentEntity('PR'), tx.receiver),
+        provider: pickEntity(tx.billing_provider, tx.payee) || pickEntity(findN1SegmentEntity('PE'), tx.service_provider, firstClaim.service_provider, tx.requester, tx.information_receiver, tx.submitter),
         patient: pickEntity(tx.patient, firstClaim.patient, tx.subscriber, firstSub),
         submitter: pickEntity(tx.submitter, tx.information_receiver)
       };
@@ -2854,7 +2842,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { nodes, edges };
     }
 
-    function renderRelationshipNodeMap(resetView = false) {
+    function renderRelationshipNodeMap(resetView = false, graph = null) {
       const svg = document.getElementById('relationshipNodeMap');
       if (!svg) return;
       if (resetView) {
@@ -2871,7 +2859,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
 
       const tok = getActiveTokens();
-      const { nodes, edges } = buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
+      const { nodes, edges } = graph || buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
       const subEl = document.getElementById('nodeMapSubtitle');
       if (subEl) {
         subEl.textContent = `[${CURRENT_DATASET.meta.tx_type}] ${CURRENT_DATASET.meta.filename} - ${nodes.length} structural nodes, ${edges.length} directed edges`;
@@ -2964,7 +2952,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     /* ==========================================================================
-       3D MOLECULAR & STRUCTURAL VIEW (HARDWARE WEBGL + SOFTWARE PROJECTION FALLBACK)
+       3D MOLECULAR & STRUCTURAL VIEW (SOFTWARE PROJECTION)
        ========================================================================== */
     const MOL_MODELS = {
       lisinopril: {
@@ -3063,15 +3051,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       lastX: 0,
       lastY: 0,
       forceSoftware: false,
-      webglReady: false,
-      gl: null,
-      glProg: null,
-      glBuf: null,
       projectedAtoms: []
     };
 
-    function buildX12LatticeModel() {
-      const { nodes, edges } = buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
+    function buildX12LatticeModel(graph = null) {
+      const { nodes, edges } = graph || buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
       const atoms = [];
       const idToIdx = {};
       const colBuckets = {};
@@ -3248,6 +3232,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       svg.innerHTML = parts.join('');
     }
 
+    let mol3dRafPending = false;
+    function schedule3dRender() {
+      if (mol3dRafPending) return;
+      mol3dRafPending = true;
+      requestAnimationFrame(() => {
+        mol3dRafPending = false;
+        request3dRender();
+      });
+    }
+
     function bind3dSurfaceEvents(surfaceEl) {
       if (!surfaceEl) return;
       surfaceEl.addEventListener('mousedown', e => {
@@ -3256,31 +3250,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         MOL_STATE.lastY = e.clientY;
       });
       window.addEventListener('mousemove', e => {
-        if (MOL_STATE.dragging) {
-          const dx = e.clientX - MOL_STATE.lastX;
-          const dy = e.clientY - MOL_STATE.lastY;
-          MOL_STATE.lastX = e.clientX;
-          MOL_STATE.lastY = e.clientY;
-          MOL_STATE.yaw += dx * 0.011;
-          MOL_STATE.pitch = Math.max(-1.45, Math.min(1.45, MOL_STATE.pitch + dy * 0.011));
-          request3dRender();
-          return;
-        }
+        if (!MOL_STATE.dragging) return;
+        const dx = e.clientX - MOL_STATE.lastX;
+        const dy = e.clientY - MOL_STATE.lastY;
+        MOL_STATE.lastX = e.clientX;
+        MOL_STATE.lastY = e.clientY;
+        MOL_STATE.yaw += dx * 0.011;
+        MOL_STATE.pitch = Math.max(-1.45, Math.min(1.45, MOL_STATE.pitch + dy * 0.011));
+        schedule3dRender();
+      });
+      surfaceEl.addEventListener('mousemove', e => {
+        if (MOL_STATE.dragging) return;
         const rect = surfaceEl.getBoundingClientRect();
-        if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
-          const mx = e.clientX - rect.left;
-          const my = e.clientY - rect.top;
-          let hit = null;
-          for (const pa of MOL_STATE.projectedAtoms) {
-            if (Math.hypot(mx - pa.sx, my - pa.sy) <= pa.sr + 3) {
-              if (!hit || pa.depth < hit.depth) hit = pa;
-            }
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        let hit = null;
+        for (const pa of MOL_STATE.projectedAtoms) {
+          if (Math.hypot(mx - pa.sx, my - pa.sy) <= pa.sr + 3) {
+            if (!hit || pa.depth < hit.depth) hit = pa;
           }
-          if (hit) {
-            showTooltip(e.clientX, e.clientY, `${hit.atom.label}\nCoords: (${hit.atom.x.toFixed(1)}, ${hit.atom.y.toFixed(1)}, ${hit.atom.z.toFixed(1)})`);
-          } else {
-            hideTooltip();
-          }
+        }
+        if (hit) {
+          showTooltip(e.clientX, e.clientY, `${hit.atom.label}\nCoords: (${hit.atom.x.toFixed(1)}, ${hit.atom.y.toFixed(1)}, ${hit.atom.z.toFixed(1)})`);
+        } else {
+          hideTooltip();
         }
       });
       window.addEventListener('mouseup', () => { MOL_STATE.dragging = false; });
@@ -3288,7 +3281,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       surfaceEl.addEventListener('wheel', e => {
         e.preventDefault();
         MOL_STATE.zoom = Math.max(0.55, Math.min(2.4, MOL_STATE.zoom * (e.deltaY < 0 ? 1.08 : 0.92)));
-        request3dRender();
+        schedule3dRender();
       }, { passive: false });
     }
 
@@ -3381,7 +3374,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           loop: (SEGMENT_KB[segId] && SEGMENT_KB[segId].loop) || 'Transaction Stream'
         });
       });
-      FILTERED_SEGMENTS = ALL_SEGMENTS.slice();
     }
 
     function getSegToneClass(id) {
@@ -3398,6 +3390,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       container.innerHTML = '';
       document.getElementById('segCountBadge').textContent = `${segments.length} segs`;
 
+      const frag = document.createDocumentFragment();
       segments.forEach(seg => {
         const isSelected = seg.idx === SELECTED_SEG_INDEX;
         const tone = getSegToneClass(seg.segment_id);
@@ -3415,17 +3408,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
           <div class="seg-raw-preview">${escapeHtml(seg.raw_text.slice(0, 110))}</div>
         `;
-        container.appendChild(div);
+        frag.appendChild(div);
       });
+      container.appendChild(frag);
     }
 
     function selectSegment(index) {
       if (index < 0 || index >= ALL_SEGMENTS.length) return;
       SELECTED_SEG_INDEX = index;
 
-      document.querySelectorAll('#segmentListContainer .seg-item').forEach(el => {
-        el.classList.toggle('seg-active', el.id === `seg-row-${index}`);
-      });
+      const prevEl = document.querySelector('#segmentListContainer .seg-item.seg-active');
+      if (prevEl) prevEl.classList.remove('seg-active');
+      const nextEl = document.getElementById(`seg-row-${index}`);
+      if (nextEl) nextEl.classList.add('seg-active');
 
       const seg = ALL_SEGMENTS[index];
       const kb = SEGMENT_KB[seg.segment_id] || {
@@ -3519,15 +3514,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function filterSegments(skipSelect = false) {
       const q = (document.getElementById('segFilterInput').value || '').toLowerCase().trim();
-      FILTERED_SEGMENTS = ALL_SEGMENTS.filter(s =>
+      const filtered = ALL_SEGMENTS.filter(s =>
         !q ||
         s.segment_id.toLowerCase().includes(q) ||
         s.raw_text.toLowerCase().includes(q) ||
         s.loop.toLowerCase().includes(q)
       );
-      renderSegmentList(FILTERED_SEGMENTS);
-      if (!skipSelect && FILTERED_SEGMENTS.length > 0 && !FILTERED_SEGMENTS.some(s => s.idx === SELECTED_SEG_INDEX)) {
-        selectSegment(FILTERED_SEGMENTS[0].idx);
+      renderSegmentList(filtered);
+      if (!skipSelect && filtered.length > 0 && !filtered.some(s => s.idx === SELECTED_SEG_INDEX)) {
+        selectSegment(filtered[0].idx);
       }
     }
 
@@ -4246,7 +4241,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
        TAB SWITCHING & CLIPBOARD / EXPORT ACTIONS
        ========================================================================== */
     function switchTab(tabId) {
-      ACTIVE_TAB = tabId;
       document.querySelectorAll('#tabBar .tab-btn').forEach(btn => {
         btn.classList.toggle('active', btn.id === `tabBtn-${tabId}`);
       });
@@ -4389,8 +4383,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       try {
         const doc = new DOMParser().parseFromString(xmlStr, 'text/xml');
-        const byLocal = (root, tag) => Array.from(root.getElementsByTagName('*')).filter(el => el.localName === tag);
-        const firstLocal = (root, tag) => byLocal(root, tag)[0] || null;
+        const byLocal = (root, tag) => Array.from(root.getElementsByTagNameNS('*', tag));
+        const firstLocal = (root, tag) => root.getElementsByTagNameNS('*', tag)[0] || null;
 
         const titleEl = firstLocal(doc, 'title');
         const idEl = firstLocal(doc, 'id');
@@ -5119,7 +5113,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       initUploadControls();
 
       autoSelect3dModelForDataset(CURRENT_DATA, CURRENT_DATASET.meta);
-      applyThemeMode(savedMode, false);
+      applyThemeMode(savedMode, false, false);
       refreshAllComponents(false);
       if (document.readyState === 'complete') {
         setTimeout(initSSEConnection, 40);
@@ -5152,23 +5146,25 @@ def generate_html_dashboard(
     title: str = "EDI X12 Semantic Mapping Engine",
     source_path: str = "inline_stream.x12",
     include_workspace_samples: bool = True,
+    _precomputed_meta: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Generate a complete, self-contained HTML5 dashboard aligned with DESIGN.md.
     """
-    ws_datasets, ws_telemetry = _load_workspace_sample_datasets() if include_workspace_samples else ([], [])
-
-    datasets: List[Dict[str, Any]] = []
-    active_index = 0
+    ws_datasets = _load_workspace_sample_datasets() if include_workspace_samples else []
 
     if parsed_data is not None:
-        primary_meta = compute_dataset_telemetry(parsed_data, raw_x12=raw_x12, source_path=source_path, parse_ms=0.38)
-        matched_idx = -1
-        for i, ds in enumerate(ws_datasets):
-            if raw_x12 and ds["meta"]["sha256_full"] == primary_meta["sha256_full"]:
-                matched_idx = i
-                break
-        if matched_idx >= 0:
+        primary_meta = (
+            _precomputed_meta
+            if _precomputed_meta is not None
+            else compute_dataset_telemetry(parsed_data, raw_x12=raw_x12, source_path=source_path, parse_ms=0.38)
+        )
+        matched_idx = (
+            next((i for i, ds in enumerate(ws_datasets) if ds["meta"]["sha256_full"] == primary_meta["sha256_full"]), None)
+            if raw_x12
+            else None
+        )
+        if matched_idx is not None:
             datasets = ws_datasets
             active_index = matched_idx
         else:
@@ -5178,8 +5174,9 @@ def generate_html_dashboard(
                     "meta": primary_meta,
                     "parsed_data": parsed_data,
                     "raw_x12": raw_x12,
-                }
-            ] + ws_datasets
+                },
+                *ws_datasets,
+            ]
             active_index = 0
     else:
         datasets = ws_datasets
@@ -5203,16 +5200,10 @@ def generate_html_dashboard(
         "generated_at": generated_at,
         "active_index": active_index,
         "datasets": datasets,
-        "telemetry_events": ws_telemetry,
     }
 
     # Safely serialize JSON for embedding inside <script> (escapes </script>, <!--, and raw HTML tags)
-    bundle_json = (
-        json.dumps(bundle, ensure_ascii=True, default=str)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
+    bundle_json = json.dumps(bundle, ensure_ascii=True, default=str).translate(_HTML_JSON_TRANS)
 
     replacements = {
         "__TITLE__": html_lib.escape(str(title), quote=True),
@@ -5258,7 +5249,6 @@ def generate_workspace_dashboard(output_path: str = "dashboard.html") -> str:
         parsed_data=None,
         output_path=output_path,
         title="EDI X12 Semantic Mapping Engine",
-        source_path="sample_data/sample_837_claim.x12",
     )
 
 

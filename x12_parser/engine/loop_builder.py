@@ -114,9 +114,17 @@ class LoopBuilder:
             else:
                 header_segments.append(seg)
 
-        # Build tree of HLs using parent_id, breaking cycles so no loop vanishes
+        return {
+            "transaction_type": tx_type,
+            "header_segments": [s.to_dict() for s in header_segments],
+            "hierarchical_loops": cls._link_hl_tree(hl_nodes),
+            "trailer_segments": [s.to_dict() for s in trailer_segments],
+        }
+
+    @staticmethod
+    def _link_hl_tree(hl_nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Link HL nodes by parent_id using union-find to break cycles so no loop vanishes."""
         hl_map: Dict[str, Dict[str, Any]] = {}
-        root_hls: List[Dict[str, Any]] = []
         for hl in hl_nodes:
             hl_id_str = str(hl["hl_id"]).strip()
             if hl_id_str:
@@ -134,6 +142,7 @@ class LoopBuilder:
                 node_id = nxt
             return root
 
+        root_hls: List[Dict[str, Any]] = []
         for hl in hl_nodes:
             parent_id = str(hl["parent_id"]).strip()
             parent = hl_map.get(parent_id) if parent_id else None
@@ -143,13 +152,7 @@ class LoopBuilder:
                 uf_parent[hl_obj_id] = _find_root(id(parent))
             else:
                 root_hls.append(hl)
-
-        return {
-            "transaction_type": tx_type,
-            "header_segments": [s.to_dict() for s in header_segments],
-            "hierarchical_loops": root_hls,
-            "trailer_segments": [s.to_dict() for s in trailer_segments],
-        }
+        return root_hls
 
     @classmethod
     def _build_non_hl_hierarchy(cls, tx_type: str, segments: List[ParsedSegment]) -> Dict[str, Any]:

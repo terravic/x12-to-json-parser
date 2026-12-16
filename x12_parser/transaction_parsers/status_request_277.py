@@ -105,76 +105,112 @@ class StatusRequest277Parser:
                 stc_info = cls._parse_stc_segment(fields)
                 if current_claim is not None:
                     current_claim["status_information"].append(stc_info)
-
-                # Category R-series or action A4 flags a request for additional documentation
-                stc1 = stc_info["status_composite"]
-                stc_fields = stc1 if isinstance(stc1, dict) else {}
-                cat_code = stc_fields.get("category_code", "")
-                action_code = stc_info["action_code"]
-                if cat_code.startswith("R") or action_code == "A4":
-                    status_desc = (
-                        stc_fields.get("category_description", "")
-                        or get_code_description("claim_status_category_code", cat_code)
-                        or "Request for Additional Information"
-                    )
-                    attachment_item = {
-                        **_claim_attachment_context(current_claim, current_subscriber),
-                        "status_category_code": cat_code,
-                        "status_category_description": status_desc,
-                        "status_code": stc_fields.get("status_code", ""),
-                        "action_code": action_code,
-                        "action_description": stc_info["action_description"],
-                        "status_effective_date": stc_info["status_effective_date"],
-                        "submitted_charges": stc_info["total_submitted_charges"],
-                    }
-                    result["required_attachments"].append(attachment_item)
-                    tracking_num = attachment_item["claim_tracking_number"]
-                    first_req_by_claim.setdefault(tracking_num, attachment_item)
-                    unmatched_reqs_by_claim[tracking_num].append(attachment_item)
+                cls._record_stc_requirement(
+                    stc_info,
+                    current_claim,
+                    current_subscriber,
+                    result["required_attachments"],
+                    first_req_by_claim,
+                    unmatched_reqs_by_claim,
+                )
 
             elif seg_id == "PWK":
-                pwk_type = fields.get("attachment_report_type_code", "")
-                trans_code = fields.get("attachment_transmission_code", "")
-                pwk_entry = {
-                    "attachment_report_type_code": pwk_type,
-                    "attachment_report_type_description": get_code_description("attachment_report_type_code", pwk_type) or "",
-                    "attachment_transmission_code": trans_code,
-                    "attachment_transmission_description": get_code_description("attachment_transmission_code", trans_code) or "",
-                    "attachment_control_number": fields.get("attachment_control_number", ""),
-                    "copies_needed": fields.get("report_copies_needed", "1"),
-                }
-                if current_claim is not None:
-                    current_claim["paperwork_requests"].append(pwk_entry)
-                    tracking_num = current_claim["claim_tracking_number"]
-                    unmatched = unmatched_reqs_by_claim.get(tracking_num)
-                    # Enrich the first unmatched STC entry for this claim; append a new entry for additional PWKs
-                    if unmatched:
-                        unmatched.popleft().update(pwk_entry)
-                        continue
-                    existing_claim_req = first_req_by_claim.get(tracking_num)
-                else:
-                    existing_claim_req = None
-
-                new_req = _claim_attachment_context(current_claim, current_subscriber)
-                if existing_claim_req is not None:
-                    for key in _INHERITED_STC_KEYS:
-                        if key in existing_claim_req:
-                            new_req[key] = existing_claim_req[key]
-                new_req.update(pwk_entry)
-                result["required_attachments"].append(new_req)
-                first_req_by_claim.setdefault(new_req["claim_tracking_number"], new_req)
+                cls._record_pwk_requirement(
+                    fields,
+                    current_claim,
+                    current_subscriber,
+                    result["required_attachments"],
+                    first_req_by_claim,
+                    unmatched_reqs_by_claim,
+                )
 
         return result
 
+    @staticmethod
+    def _record_stc_requirement(
+        stc_info: Dict[str, Any],
+        current_claim: Optional[Dict[str, Any]],
+        current_subscriber: Optional[Dict[str, Any]],
+        required_attachments: List[Dict[str, Any]],
+        first_req_by_claim: Dict[str, Dict[str, Any]],
+        unmatched_reqs_by_claim: DefaultDict[str, Deque[Dict[str, Any]]],
+    ) -> None:
+        """Flag an STC segment as a clinical documentation request when category is R-series or action is A4."""
+        stc1 = stc_info["status_composite"]
+        stc_fields = stc1 if isinstance(stc1, dict) else {}
+        cat_code = stc_fields.get("category_code", "")
+        action_code = stc_info["action_code"]
+        if not (cat_code.startswith("R") or action_code == "A4"):
+            return
+
+        status_desc = (
+            stc_fields.get("category_description", "")
+            or get_code_description("claim_status_category_code", cat_code)
+            or "Request for Additional Information"
+        )
+        attachment_item = {
+            **_claim_attachment_context(current_claim, current_subscriber),
+            "status_category_code": cat_code,
+            "status_category_description": status_desc,
+            "status_code": stc_fields.get("status_code", ""),
+            "action_code": action_code,
+            "action_description": stc_info["action_description"],
+            "status_effective_date": stc_info["status_effective_date"],
+            "submitted_charges": stc_info["total_submitted_charges"],
+        }
+        required_attachments.append(attachment_item)
+        tracking_num = attachment_item["claim_tracking_number"]
+        first_req_by_claim.setdefault(tracking_num, attachment_item)
+        unmatched_reqs_by_claim[tracking_num].append(attachment_item)
+
+    @staticmethod
+    def _record_pwk_requirement(
+        fields: Dict[str, Any],
+        current_claim: Optional[Dict[str, Any]],
+        current_subscriber: Optional[Dict[str, Any]],
+        required_attachments: List[Dict[str, Any]],
+        first_req_by_claim: Dict[str, Dict[str, Any]],
+        unmatched_reqs_by_claim: DefaultDict[str, Deque[Dict[str, Any]]],
+    ) -> None:
+        """Attach PWK details to the first unmatched STC entry for the claim, or append a new entry."""
+        pwk_type = fields.get("attachment_report_type_code", "")
+        trans_code = fields.get("attachment_transmission_code", "")
+        pwk_entry = {
+            "attachment_report_type_code": pwk_type,
+            "attachment_report_type_description": get_code_description("attachment_report_type_code", pwk_type) or "",
+            "attachment_transmission_code": trans_code,
+            "attachment_transmission_description": get_code_description("attachment_transmission_code", trans_code) or "",
+            "attachment_control_number": fields.get("attachment_control_number", ""),
+            "copies_needed": fields.get("report_copies_needed", "1"),
+        }
+        existing_claim_req: Optional[Dict[str, Any]] = None
+        if current_claim is not None:
+            current_claim["paperwork_requests"].append(pwk_entry)
+            tracking_num = current_claim["claim_tracking_number"]
+            unmatched = unmatched_reqs_by_claim.get(tracking_num)
+            if unmatched:
+                unmatched.popleft().update(pwk_entry)
+                return
+            existing_claim_req = first_req_by_claim.get(tracking_num)
+
+        new_req = _claim_attachment_context(current_claim, current_subscriber)
+        if existing_claim_req is not None:
+            for key in _INHERITED_STC_KEYS:
+                if key in existing_claim_req:
+                    new_req[key] = existing_claim_req[key]
+        new_req.update(pwk_entry)
+        required_attachments.append(new_req)
+        first_req_by_claim.setdefault(new_req["claim_tracking_number"], new_req)
+
     @classmethod
-    def _parse_stc_segment(cls, f: Dict[str, Any]) -> Dict[str, Any]:
-        stc1 = f.get("health_care_claim_status_composite", {})
-        action_code = f.get("action_code", "")
+    def _parse_stc_segment(cls, fields: Dict[str, Any]) -> Dict[str, Any]:
+        stc1 = fields.get("health_care_claim_status_composite", {})
+        action_code = fields.get("action_code", "")
         return {
             "status_composite": stc1,
-            "status_effective_date": f.get("status_information_effective_date", ""),
+            "status_effective_date": fields.get("status_information_effective_date", ""),
             "action_code": action_code,
             "action_description": get_code_description("action_code", action_code) or "",
-            "total_submitted_charges": safe_float(f.get("total_submitted_charges_for_claim"), 0.0),
-            "amount_paid": safe_float(f.get("monetary_amount_paid"), 0.0),
+            "total_submitted_charges": safe_float(fields.get("total_submitted_charges_for_claim"), 0.0),
+            "amount_paid": safe_float(fields.get("monetary_amount_paid"), 0.0),
         }

@@ -6,7 +6,6 @@ the clinical CCDAParser to produce structured `attached_clinical_data`.
 """
 
 import logging
-import re
 from typing import Dict, List, Any
 from ..engine.segment_parser import ParsedSegment
 from ..engine.dictionary import get_code_description
@@ -14,7 +13,6 @@ from ..clinical_parsers.ccda_parser import CCDAParser
 from ._common import parse_dmg, parse_n3, parse_n4, parse_nm1
 
 logger = logging.getLogger(__name__)
-_LEADING_XML_RE = re.compile(r"\s*<")
 _ENTITY_ROLES = {
     "41": "submitter",
     "40": "receiver",
@@ -97,7 +95,7 @@ class Attachment275Parser:
         result["raw_payload_info"] = {
             "format": filter_type or "XML",
             "length_bytes": payload_length or len(raw_payload),
-            "is_base64": bool(raw_payload) and _LEADING_XML_RE.match(raw_payload) is None,
+            "is_base64": bool(raw_payload) and not raw_payload.lstrip().startswith("<"),
         }
 
         if raw_payload:

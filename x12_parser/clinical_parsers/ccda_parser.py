@@ -7,8 +7,9 @@ from standard HL7 C-CDA R2.1 / R1.1 XML documents.
 """
 
 import base64
+import binascii
 import xml.etree.ElementTree as ET
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 _LOINC_ALLERGIES = "48765-2"
 _LOINC_MEDICATIONS = "10160-0"
@@ -49,7 +50,7 @@ def _get_element_text(elem: Optional[ET.Element]) -> str:
 
 
 def _direct_children(parent: ET.Element, tag_name: str) -> List[ET.Element]:
-    return [child for child in parent if _clean_tag(child) == tag_name]
+    return parent.findall(f"{{*}}{tag_name}")
 
 
 class CCDAParser:
@@ -62,26 +63,16 @@ class CCDAParser:
 
     def _prepare_content(self, content: Union[str, bytes]) -> str:
         """Decode base64 or clean raw XML string."""
-        if isinstance(content, bytes):
-            stripped_bytes = content.strip()
-            if not stripped_bytes.startswith(b"<"):
-                try:
-                    decoded = base64.b64decode(stripped_bytes)
-                    if b"<" in decoded and b">" in decoded:
-                        return decoded.decode("utf-8", errors="replace").strip()
-                except Exception:
-                    pass
-            return stripped_bytes.decode("utf-8", errors="replace")
-
-        content = content.strip()
-        if not content.startswith("<"):
+        # Valid base64 is pure ASCII, so decoding bytes first is lossless for both XML and base64.
+        text = (content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content).strip()
+        if not text.startswith("<"):
             try:
-                decoded_str = base64.b64decode(content).decode("utf-8", errors="replace")
-                if "<" in decoded_str and ">" in decoded_str:
-                    return decoded_str.strip()
-            except Exception:
+                decoded = base64.b64decode(text).decode("utf-8", errors="replace")
+                if "<" in decoded and ">" in decoded:
+                    return decoded.strip()
+            except (binascii.Error, ValueError):
                 pass
-        return content
+        return text
 
     def _parse_xml(self) -> ET.Element:
         """Parse XML string into ElementTree."""
@@ -104,44 +95,37 @@ class CCDAParser:
                 sections.setdefault(code, sec)
         return sections
 
-    def _find_child_by_tag(self, parent: Optional[ET.Element], tag_name: str) -> Optional[ET.Element]:
+    @staticmethod
+    def _find_child_by_tag(parent: Optional[ET.Element], tag_name: str) -> Optional[ET.Element]:
         """Find immediate child matching local tag name."""
-        if parent is None:
-            return None
-        for child in parent:
-            if _clean_tag(child) == tag_name:
-                return child
-        return None
+        return parent.find(f"{{*}}{tag_name}") if parent is not None else None
 
-    def _find_child_path(self, parent: Optional[ET.Element], *tags: str) -> Optional[ET.Element]:
-        current = parent
-        for tag in tags:
-            current = self._find_child_by_tag(current, tag)
-            if current is None:
-                return None
-        return current
+    @staticmethod
+    def _find_child_path(parent: Optional[ET.Element], *tags: str) -> Optional[ET.Element]:
+        if parent is None or not tags:
+            return parent
+        return parent.find("/".join(f"{{*}}{tag}" for tag in tags))
 
     def _child_attr(self, parent: Optional[ET.Element], tag_name: str, attr: str, default: str = "") -> str:
         child = self._find_child_by_tag(parent, tag_name)
         return child.attrib.get(attr, default) if child is not None else default
 
-    def _find_descendant_by_tag(self, parent: ET.Element, tag_name: str) -> Optional[ET.Element]:
+    @staticmethod
+    def _find_descendant_by_tag(parent: ET.Element, tag_name: str) -> Optional[ET.Element]:
         """Find first descendant matching local tag name."""
-        for elem in parent.iter():
-            if _clean_tag(elem) == tag_name:
-                return elem
-        return None
+        return parent.find(f".//{{*}}{tag_name}")
 
-    def _find_all_descendants_by_tag(self, parent: ET.Element, tag_name: str) -> List[ET.Element]:
-        """Find all descendants matching local tag name."""
-        return [elem for elem in parent.iter() if _clean_tag(elem) == tag_name]
+    @staticmethod
+    def _find_all_descendants_by_tag(parent: ET.Element, tag_name: str) -> Iterator[ET.Element]:
+        """Yield all descendants matching local tag name."""
+        return parent.iterfind(f".//{{*}}{tag_name}")
 
     def _parse_section_entries(
         self,
         loinc_code: str,
         parse_entry: Callable[[ET.Element], List[Dict[str, Any]]],
     ) -> List[Dict[str, Any]]:
-        sec = self._get_section_by_loinc(loinc_code)
+        sec = self._sections_by_loinc.get(loinc_code)
         if sec is None:
             return []
         items: List[Dict[str, Any]] = []
@@ -271,9 +255,37 @@ class CCDAParser:
             "country": country,
         }
 
-    def _get_section_by_loinc(self, loinc_code: str) -> Optional[ET.Element]:
-        """Locate section element matching a specific LOINC code."""
-        return self._sections_by_loinc.get(loinc_code)
+    def _parse_allergy_observation(self, obs: ET.Element, act_status: str) -> Optional[Dict[str, Any]]:
+        substance_name = ""
+        substance_code = ""
+        code_system = ""
+        reaction = ""
+        severity = ""
+
+        for pe in self._find_all_descendants_by_tag(obs, "playingEntity"):
+            code_elem = self._find_child_by_tag(pe, "code")
+            if code_elem is not None:
+                substance_name = code_elem.attrib.get("displayName", "")
+                substance_code = code_elem.attrib.get("code", "")
+                code_system = code_elem.attrib.get("codeSystemName", "RxNorm")
+
+        for inner_obs in obs.iterfind(".//{*}entryRelationship//{*}observation"):
+            disp = self._child_attr(inner_obs, "value", "displayName")
+            if disp in ("Mild", "Moderate", "Severe"):
+                severity = disp
+            elif disp:
+                reaction = disp
+
+        if not (substance_name or reaction):
+            return None
+        return {
+            "substance": substance_name or "Allergen",
+            "code": substance_code,
+            "code_system": code_system,
+            "status": act_status,
+            "reaction": reaction,
+            "severity": severity,
+        }
 
     def _parse_allergies(self) -> List[Dict[str, Any]]:
         """Parse Allergies and Adverse Reactions section (LOINC 48765-2)."""
@@ -286,36 +298,9 @@ class CCDAParser:
 
             items: List[Dict[str, Any]] = []
             for obs in self._find_all_descendants_by_tag(entry, "observation"):
-                substance_name = ""
-                substance_code = ""
-                code_system = ""
-                reaction = ""
-                severity = ""
-
-                for pe in self._find_all_descendants_by_tag(obs, "playingEntity"):
-                    code_elem = self._find_child_by_tag(pe, "code")
-                    if code_elem is not None:
-                        substance_name = code_elem.attrib.get("displayName", "")
-                        substance_code = code_elem.attrib.get("code", "")
-                        code_system = code_elem.attrib.get("codeSystemName", "RxNorm")
-
-                for er in self._find_all_descendants_by_tag(obs, "entryRelationship"):
-                    for inner_obs in self._find_all_descendants_by_tag(er, "observation"):
-                        disp = self._child_attr(inner_obs, "value", "displayName")
-                        if disp in ("Mild", "Moderate", "Severe"):
-                            severity = disp
-                        elif disp:
-                            reaction = disp
-
-                if substance_name or reaction:
-                    items.append({
-                        "substance": substance_name or "Allergen",
-                        "code": substance_code,
-                        "code_system": code_system,
-                        "status": act_status,
-                        "reaction": reaction,
-                        "severity": severity,
-                    })
+                parsed_obs = self._parse_allergy_observation(obs, act_status)
+                if parsed_obs is not None:
+                    items.append(parsed_obs)
             return items
 
         return self._parse_section_entries(_LOINC_ALLERGIES, _parse_entry)
@@ -355,14 +340,17 @@ class CCDAParser:
 
         return self._parse_section_entries(_LOINC_MEDICATIONS, _parse_entry)
 
-    def _find_top_level_observations(self, elem: ET.Element) -> List[ET.Element]:
+    @staticmethod
+    def _find_top_level_observations(elem: ET.Element) -> List[ET.Element]:
         """Collect top-level <observation> elements inside an entry without descending into nested observations."""
         found: List[ET.Element] = []
-        for child in elem:
-            if _clean_tag(child) == "observation":
-                found.append(child)
+        stack = list(reversed(elem))
+        while stack:
+            node = stack.pop()
+            if _clean_tag(node) == "observation":
+                found.append(node)
             else:
-                found.extend(self._find_top_level_observations(child))
+                stack.extend(reversed(node))
         return found
 
     def _parse_problems(self) -> List[Dict[str, Any]]:
@@ -451,7 +439,11 @@ class CCDAParser:
         """Extract Chief Complaint, Assessment & Plan, Progress Notes, and Medical Necessity justification."""
         notes: Dict[str, Any] = {}
         for output_key, loinc_codes in _NOTE_SECTIONS:
-            sec = next((s for code in loinc_codes if (s := self._get_section_by_loinc(code)) is not None), None)
+            sec: Optional[ET.Element] = None
+            for code in loinc_codes:
+                sec = self._sections_by_loinc.get(code)
+                if sec is not None:
+                    break
             text_elem = self._find_child_by_tag(sec, "text")
             if text_elem is not None:
                 notes[output_key] = _get_element_text(text_elem)

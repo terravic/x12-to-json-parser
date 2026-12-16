@@ -5,7 +5,7 @@ X12 278 (Health Care Services Review - Prior Authorization Request & Response) P
 from typing import Dict, List, Any, Optional
 from ..engine.segment_parser import ParsedSegment
 from ..engine.dictionary import get_code_description
-from ._common import parse_bht
+from ._common import iter_hi_diagnoses, parse_bht
 
 _APPROVAL_STATUS_BY_ACTION = {"A1": "Approved", "A2": "Approved", "A3": "Denied"}
 _SERVICE_TYPE_BY_SEGMENT = {"SV1": "professional", "SV2": "institutional", "SV3": "dental"}
@@ -84,9 +84,7 @@ class PriorAuthParser:
                     current_event["review_results"].append(hcr_info)
 
             elif seg_id == "HI" and current_event is not None:
-                for elem_v in fields.values():
-                    if isinstance(elem_v, dict) and elem_v.get("code"):
-                        current_event["diagnoses"].append(elem_v)
+                current_event["diagnoses"].extend(iter_hi_diagnoses(fields))
 
             elif seg_id in ("SV1", "SV2", "SV3") and current_event is not None:
                 current_service = {

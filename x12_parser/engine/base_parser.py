@@ -153,19 +153,7 @@ class X12Parser:
                 }
                 current_tx_segments = [seg]
 
-                if current_group is not None:
-                    current_group["transaction_sets"].append(current_tx)
-                else:
-                    # Isolated transaction set without an active GS group
-                    groups = interchange["functional_groups"]
-                    if not groups or groups[-1].get("functional_group_trailer"):
-                        groups.append({
-                            "functional_group_header": {},
-                            "transaction_sets": [current_tx],
-                            "functional_group_trailer": {},
-                        })
-                    else:
-                        groups[-1]["transaction_sets"].append(current_tx)
+                self._attach_to_group(interchange, current_group, current_tx)
 
             elif seg_id == "SE":
                 if current_tx is not None:
@@ -185,6 +173,26 @@ class X12Parser:
             len(group["transaction_sets"]) for group in groups
         )
         return interchange
+
+    @staticmethod
+    def _attach_to_group(
+        interchange: Dict[str, Any],
+        current_group: Optional[Dict[str, Any]],
+        current_tx: Dict[str, Any],
+    ) -> None:
+        """Attach a transaction set to the active GS group or an implicit isolated group."""
+        if current_group is not None:
+            current_group["transaction_sets"].append(current_tx)
+            return
+        groups = interchange["functional_groups"]
+        if not groups or groups[-1].get("functional_group_trailer"):
+            groups.append({
+                "functional_group_header": {},
+                "transaction_sets": [current_tx],
+                "functional_group_trailer": {},
+            })
+        else:
+            groups[-1]["transaction_sets"].append(current_tx)
 
     def _parse_transaction_payload(self, tx_type: str, segments: List[ParsedSegment]) -> Dict[str, Any]:
         """Route to specialized transaction parser."""

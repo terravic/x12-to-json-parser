@@ -9,6 +9,14 @@ from ._common import parse_n3, parse_n4
 
 _N1_PARTY_KEYS = {"PR": "payer", "PE": "payee"}
 _CLAIM_ENTITY_KEYS = {"QC": "patient", "IL": "insured", "82": "service_provider"}
+_PLB_KEY_PAIRS = tuple(
+    (f"adjustment_identifier_{i}", f"provider_adjustment_amount_{i}")
+    for i in range(1, 7)
+)
+_CAS_KEY_TRIPLES = tuple(
+    (f"claim_adjustment_reason_code_{i}", f"adjustment_amount_{i}", f"adjustment_quantity_{i}")
+    for i in range(1, 7)
+)
 
 
 class Remittance835Parser:
@@ -151,9 +159,9 @@ class Remittance835Parser:
         provider_id = fields.get("provider_identifier", "")
         fiscal_date = fields.get("fiscal_period_date", "")
         entries: List[Dict[str, Any]] = []
-        for i in range(1, 7):
-            adj_id = fields.get(f"adjustment_identifier_{i}", "")
-            adj_amt_raw = fields.get(f"provider_adjustment_amount_{i}", "")
+        for id_key, amt_key in _PLB_KEY_PAIRS:
+            adj_id = fields.get(id_key, "")
+            adj_amt_raw = fields.get(amt_key, "")
             if adj_id or adj_amt_raw != "":
                 entries.append({
                     "provider_identifier": provider_id,
@@ -164,24 +172,23 @@ class Remittance835Parser:
         return entries
 
     @classmethod
-    def _parse_cas_segment(cls, f: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _parse_cas_segment(cls, fields: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Parse multiple adjustment reason codes and amounts inside a single CAS segment."""
-        group_code = f.get("claim_adjustment_group_code", "")
+        group_code = fields.get("claim_adjustment_group_code", "")
         group_desc = get_code_description("claim_adjustment_group_code", group_code) or group_code
 
         adjustments: List[Dict[str, Any]] = []
-        for i in range(1, 7):
-            reason_code = f.get(f"claim_adjustment_reason_code_{i}", "")
-            amount_str = f.get(f"adjustment_amount_{i}", "")
-            qty_str = f.get(f"adjustment_quantity_{i}", "")
+        for reason_key, amt_key, qty_key in _CAS_KEY_TRIPLES:
+            reason_code = fields.get(reason_key, "")
+            amount_str = fields.get(amt_key, "")
+            qty_str = fields.get(qty_key, "")
 
             if reason_code or amount_str:
-                amt = safe_float(amount_str, 0.0)
                 adjustments.append({
                     "group_code": group_code,
                     "group_description": group_desc,
                     "reason_code": reason_code,
-                    "adjustment_amount": amt,
+                    "adjustment_amount": safe_float(amount_str, 0.0),
                     "quantity": safe_float(qty_str, None),
                 })
 

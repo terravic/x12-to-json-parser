@@ -10,22 +10,89 @@ import hashlib
 import html as html_lib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..engine.segment_parser import safe_float
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SYSTEM_THEME_LOCK = threading.Lock()
 _CACHED_SYSTEM_THEME: Optional[str] = None
 _SAMPLE_CACHE_LOCK = threading.Lock()
 _SAMPLE_CACHE_KEY: Optional[Tuple[Tuple[str, int, int], ...]] = None
 _SAMPLE_CACHE_DATA: List[Dict[str, Any]] = []
+_SAMPLE_CACHE_JSON: List[str] = []
 _HTML_JSON_TRANS = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r"__(?:TITLE|TX_BADGE|GENERATED_AT|BUNDLE_JSON)__")
+
+
+def _dump_html_json(obj: Any) -> str:
+    """Serialize JSON safely for embedding inside an inline <script> block."""
+    return json.dumps(obj, ensure_ascii=True, default=str).translate(_HTML_JSON_TRANS)
+
+
+def _probe_linux_theme() -> Optional[str]:
+    for prop in ("color-scheme", "gtk-theme"):
+        try:
+            res = subprocess.run(
+                ["gsettings", "get", "org.gnome.desktop.interface", prop],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+        except FileNotFoundError:
+            break
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode != 0:
+            continue
+        out = res.stdout.strip().lower()
+        if "dark" in out:
+            return "dark"
+        if prop == "color-scheme" and ("light" in out or "default" in out):
+            return "light"
+
+    kde_path = Path.home() / ".config" / "kdeglobals"
+    try:
+        with kde_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.strip().startswith("ColorScheme=") and "dark" in line.lower():
+                    return "dark"
+    except OSError:
+        pass
+    return None
+
+
+def _probe_macos_theme() -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["defaults", "read", "-g", "AppleInterfaceStyle"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        return "dark" if res.returncode == 0 and "dark" in res.stdout.lower() else "light"
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _probe_windows_theme() -> Optional[str]:
+    try:
+        import winreg  # type: ignore[import-not-found]
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return "dark" if val == 0 else "light"
+    except OSError:
+        return None
 
 
 def _probe_host_system_theme() -> Optional[str]:
@@ -44,60 +111,11 @@ def _probe_host_system_theme() -> Optional[str]:
             return "dark" if int(bg_code) < 7 else "light"
 
     if sys.platform.startswith("linux"):
-        for prop in ("color-scheme", "gtk-theme"):
-            try:
-                res = subprocess.run(
-                    ["gsettings", "get", "org.gnome.desktop.interface", prop],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                )
-            except FileNotFoundError:
-                break
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if res.returncode != 0:
-                continue
-            out = res.stdout.strip().lower()
-            if "dark" in out:
-                return "dark"
-            if prop == "color-scheme" and ("light" in out or "default" in out):
-                return "light"
-
-        kde_path = os.path.expanduser("~/.config/kdeglobals")
-        try:
-            with open(kde_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if line.strip().startswith("ColorScheme=") and "dark" in line.lower():
-                        return "dark"
-        except OSError:
-            pass
-        return None
-
+        return _probe_linux_theme()
     if sys.platform == "darwin":
-        try:
-            res = subprocess.run(
-                ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-            )
-            return "dark" if res.returncode == 0 and "dark" in res.stdout.lower() else "light"
-        except (OSError, subprocess.SubprocessError):
-            return None
-
+        return _probe_macos_theme()
     if sys.platform == "win32":
-        try:
-            import winreg  # type: ignore[import-not-found]
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            ) as key:
-                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return "dark" if val == 0 else "light"
-        except OSError:
-            return None
-
+        return _probe_windows_theme()
     return None
 
 
@@ -153,8 +171,242 @@ _SEGMENT_STRATUM: Dict[str, str] = {
 }
 
 
-def _classify_segment_stratum(seg_id: str) -> str:
-    return _SEGMENT_STRATUM.get(seg_id, "Loop 2400/Clinical")
+def _validation_record(
+    rule_id: str,
+    scope: str,
+    check: str,
+    expected: str,
+    observed: str,
+    status: str,
+) -> Dict[str, str]:
+    return {
+        "rule_id": rule_id,
+        "scope": scope,
+        "check": check,
+        "expected": expected,
+        "observed": observed,
+        "status": status,
+    }
+
+
+def _count_stratum_segments(parsed_data: Dict[str, Any], groups: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts = {k: 0 for k in LOOP_STRATA}
+    if parsed_data.get("interchange_header"):
+        counts["Envelope"] += 1
+    if parsed_data.get("interchange_trailer"):
+        counts["Envelope"] += 1
+    for g in groups:
+        if g.get("functional_group_header"):
+            counts["Envelope"] += 1
+        if g.get("functional_group_trailer"):
+            counts["Envelope"] += 1
+        for ts in g.get("transaction_sets") or []:
+            for seg in ts.get("segments") or []:
+                stratum = _SEGMENT_STRATUM.get(seg.get("segment_id", ""), "Loop 2400/Clinical")
+                counts[stratum] += 1
+    return counts
+
+
+def _validate_envelope_controls(
+    isa_ctrl: str,
+    iea_ctrl: str,
+    gs_ctrl: str,
+    ge_ctrl: str,
+    st_ctrl: str,
+    se_ctrl: str,
+    se_fields: Dict[str, Any],
+    tx_segments: List[Dict[str, Any]],
+) -> List[Dict[str, str]]:
+    validations: List[Dict[str, str]] = []
+    for rule_id, scope, check, expected, observed in (
+        ("X12-ENV-01", "ISA13 / IEA02", "Interchange Control Number Parity", isa_ctrl, iea_ctrl),
+        ("X12-ENV-02", "GS06 / GE02", "Functional Group Control Parity", gs_ctrl, ge_ctrl),
+        ("X12-ENV-03", "ST02 / SE02", "Transaction Set Control Parity", st_ctrl, se_ctrl),
+    ):
+        if expected and observed:
+            validations.append(_validation_record(
+                rule_id, scope, check, expected, observed, "PASS" if expected == observed else "ERROR"
+            ))
+
+    se_count_decl = str(se_fields.get("number_of_included_segments", "")).strip()
+    se_count_obs = len(tx_segments)
+    if se_count_decl.isdigit() and se_count_obs > 0:
+        decl_int = int(se_count_decl)
+        diff = abs(decl_int - se_count_obs)
+        count_status = "PASS" if diff == 0 else ("WARN" if diff <= 3 else "ERROR")
+        validations.append(_validation_record(
+            "X12-SEG-04",
+            "SE01 Count",
+            "Transaction Segment Count Audit",
+            f"{decl_int} segs",
+            f"{se_count_obs} segs",
+            count_status,
+        ))
+    return validations
+
+
+def _telemetry_837(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    billed_total = 0.0
+    validations: List[Dict[str, str]] = []
+    for c in parsed_tx.get("claims") or []:
+        clm_amt = safe_float(c.get("total_claim_charge_amount"))
+        billed_total += clm_amt
+        line_sum = sum(safe_float(sl.get("charge_amount")) for sl in (c.get("service_lines") or []))
+        validations.append(_validation_record(
+            "HIPAA-837-BAL",
+            f"Claim {c.get('claim_id', '2300')}",
+            "CLM02 Charge vs Sum(SV102) Lines",
+            f"${clm_amt:,.2f}",
+            f"${line_sum:,.2f}",
+            "PASS" if abs(clm_amt - line_sum) < 0.01 else "ERROR",
+        ))
+    return {"billed": billed_total}, validations
+
+
+def _telemetry_835(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    fin = parsed_tx.get("financial_information") or {}
+    paid_total = safe_float(fin.get("total_payment_amount"))
+    billed_total = 0.0
+    adjustment_total = 0.0
+    patient_resp_total = 0.0
+    validations: List[Dict[str, str]] = []
+    for c in parsed_tx.get("claims") or []:
+        c_billed = safe_float(c.get("total_claim_charge_amount"))
+        c_paid = safe_float(c.get("claim_payment_amount"))
+        billed_total += c_billed
+        patient_resp_total += safe_float(c.get("patient_responsibility_amount"))
+        c_adj = sum(safe_float(a.get("adjustment_amount")) for a in (c.get("adjustments") or []))
+        adjustment_total += c_adj
+        validations.append(_validation_record(
+            "ERA-835-REC",
+            f"CLP {c.get('patient_control_number', '2100')}",
+            "CLP03 Billed == CLP04 Paid + CAS Adjustments",
+            f"${c_billed:,.2f}",
+            f"${c_paid + c_adj:,.2f}",
+            "PASS" if abs(c_billed - (c_paid + c_adj)) < 0.01 else "WARN",
+        ))
+    return {
+        "billed": billed_total,
+        "paid": paid_total,
+        "adjustments": adjustment_total,
+        "patient_responsibility": patient_resp_total,
+    }, validations
+
+
+def _telemetry_277(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    req_att = parsed_tx.get("required_attachments") or []
+    pended_exposure = sum(safe_float(a.get("submitted_charges")) for a in req_att)
+    if pended_exposure == 0.0:
+        for cs in parsed_tx.get("claim_statuses") or []:
+            for stc in cs.get("status_information") or []:
+                cat = (stc.get("status_composite") or {}).get("category_code", "")
+                if str(cat).startswith("R") or stc.get("action_code") == "A4":
+                    pended_exposure += safe_float(stc.get("total_submitted_charges"))
+    validations: List[Dict[str, str]] = []
+    if req_att:
+        a0 = req_att[0]
+        validations.append(_validation_record(
+            "STC-277-PEND",
+            f"STC {a0.get('status_category_code', 'R4')}/{a0.get('action_code', 'A4')}",
+            "Pended Claim Requires Clinical Attachment",
+            "Complete",
+            f"PWK {a0.get('attachment_report_type_code', '09')} Required",
+            "ALERT",
+        ))
+    return {"pended_exposure": pended_exposure}, validations
+
+
+def _telemetry_275(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    clin = parsed_tx.get("attached_clinical_data") or {}
+    clin_ok = bool(clin) and not clin.get("error")
+    allergies = clin.get("allergies") or []
+    meds = clin.get("medications") or []
+    vitals = clin.get("vital_signs") or []
+    validations = [_validation_record(
+        "HL7-CCDA-21",
+        "BDS / ClinicalDocument",
+        "HL7 C-CDA R2.1 Structured Body Extraction",
+        "Valid XML",
+        (
+            f"{len(meds)} Med, {len(allergies)} Allergy, {len(vitals)} Vitals"
+            if clin_ok
+            else str(clin.get("error") or "Missing C-CDA payload")
+        ),
+        "PASS" if clin_ok else "ERROR",
+    )]
+    for alg in allergies:
+        sev = str(alg.get("severity", "")).lower()
+        if "severe" in sev or "anaphylaxis" in str(alg.get("reaction", "")).lower():
+            alg_code = alg.get("code") or "Unknown"
+            alg_sub = alg.get("substance") or "Unknown Substance"
+            alg_react = alg.get("reaction") or "Adverse Reaction"
+            alg_sev = alg.get("severity") or "Severe"
+            validations.append(_validation_record(
+                "CLIN-ALG-SEV",
+                f"RxNorm {alg_code}",
+                f"High-Severity Allergy: {alg_sub}",
+                "Screen Contraindication",
+                f"{alg_react} ({alg_sev})",
+                "ALERT",
+            ))
+    return {}, validations
+
+
+def _telemetry_271(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    sub = parsed_tx.get("subscriber") or {}
+    bens = sub.get("eligibility_benefits") or parsed_tx.get("eligibility_benefits") or []
+    active_cov = any(str(b.get("eligibility_code")) == "1" for b in bens)
+    return {}, [_validation_record(
+        "ELIG-271-COV",
+        "Loop 2110C EB",
+        "Subscriber Active Plan Benefit Verification",
+        "EB01 = 1 (Active)",
+        f"{len(bens)} Benefit Rows ({'Active' if active_cov else 'Review'})",
+        "PASS" if active_cov else "WARN",
+    )]
+
+
+def _telemetry_270(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    inqs = parsed_tx.get("inquiries") or []
+    return {}, [_validation_record(
+        "ELIG-270-EQ",
+        "Loop 2110C EQ",
+        "Service Type Eligibility Inquiry Well-Formed",
+        ">=1 EQ Segment",
+        f"{len(inqs)} Service Inquiry",
+        "PASS" if len(inqs) >= 1 else "WARN",
+    )]
+
+
+def _telemetry_278(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    billed_total = 0.0
+    validations: List[Dict[str, str]] = []
+    for ev in parsed_tx.get("events") or []:
+        for sv in ev.get("services") or []:
+            billed_total += safe_float(sv.get("charge_amount"))
+        revs = ev.get("review_results") or []
+        approved = any(r.get("action_code") == "A1" for r in revs)
+        auth_num = revs[0].get("review_identification_number", "AUTH") if revs else "PENDING"
+        validations.append(_validation_record(
+            "PA-278-HCR",
+            "Loop 2000E HCR",
+            "Utilization Management Review Certification",
+            "A1 Certified",
+            auth_num,
+            "PASS" if approved else "WARN",
+        ))
+    return {"billed": billed_total}, validations
+
+
+_TX_TELEMETRY_HANDLERS: Dict[str, Callable[[Dict[str, Any]], Tuple[Dict[str, float], List[Dict[str, str]]]]] = {
+    "837": _telemetry_837,
+    "835": _telemetry_835,
+    "277": _telemetry_277,
+    "275": _telemetry_275,
+    "271": _telemetry_271,
+    "270": _telemetry_270,
+    "278": _telemetry_278,
+}
 
 
 def compute_dataset_telemetry(
@@ -186,24 +438,7 @@ def compute_dataset_telemetry(
     parsed_tx = first_tx.get("parsed_transaction") or {}
     tx_segments = first_tx.get("segments") or []
 
-    # Count segments across loop strata (including outer envelope segments)
-    stratum_counts = {k: 0 for k in LOOP_STRATA}
-    if parsed_data.get("interchange_header"):
-        stratum_counts["Envelope"] += 1
-    if parsed_data.get("interchange_trailer"):
-        stratum_counts["Envelope"] += 1
-    for g in groups:
-        if g.get("functional_group_header"):
-            stratum_counts["Envelope"] += 1
-        if g.get("functional_group_trailer"):
-            stratum_counts["Envelope"] += 1
-        for ts in g.get("transaction_sets") or []:
-            for s in ts.get("segments") or []:
-                sid = s.get("segment_id", "")
-                stratum_counts[_classify_segment_stratum(sid)] += 1
-
-    # Empirical HIPAA 5010 & C-CDA Validation Records
-    validations: List[Dict[str, str]] = []
+    stratum_counts = _count_stratum_segments(parsed_data, groups)
 
     isa_ctrl = str(isa_fields.get("interchange_control_number", "")).strip()
     iea_ctrl = str(iea_fields.get("interchange_control_number", "")).strip()
@@ -211,180 +446,24 @@ def compute_dataset_telemetry(
     ge_ctrl = str(ge_fields.get("group_control_number", "")).strip()
     st_ctrl = str(st_fields.get("transaction_set_control_number", first_tx.get("transaction_set_control_number", ""))).strip()
     se_ctrl = str(se_fields.get("transaction_set_control_number", "")).strip()
-    for rule_id, scope, check, expected, observed in (
-        ("X12-ENV-01", "ISA13 / IEA02", "Interchange Control Number Parity", isa_ctrl, iea_ctrl),
-        ("X12-ENV-02", "GS06 / GE02", "Functional Group Control Parity", gs_ctrl, ge_ctrl),
-        ("X12-ENV-03", "ST02 / SE02", "Transaction Set Control Parity", st_ctrl, se_ctrl),
-    ):
-        if expected and observed:
-            validations.append({
-                "rule_id": rule_id,
-                "scope": scope,
-                "check": check,
-                "expected": expected,
-                "observed": observed,
-                "status": "PASS" if expected == observed else "ERROR",
-            })
 
-    se_count_decl = str(se_fields.get("number_of_included_segments", "")).strip()
-    se_count_obs = len(tx_segments)
-    if se_count_decl.isdigit() and se_count_obs > 0:
-        decl_int = int(se_count_decl)
-        diff = abs(decl_int - se_count_obs)
-        if diff == 0:
-            count_status = "PASS"
-        elif diff <= 3:
-            count_status = "WARN"
-        else:
-            count_status = "ERROR"
-        validations.append({
-            "rule_id": "X12-SEG-04",
-            "scope": "SE01 Count",
-            "check": "Transaction Segment Count Audit",
-            "expected": f"{decl_int} segs",
-            "observed": f"{se_count_obs} segs",
-            "status": count_status,
-        })
+    validations = _validate_envelope_controls(
+        isa_ctrl, iea_ctrl, gs_ctrl, ge_ctrl, st_ctrl, se_ctrl, se_fields, tx_segments
+    )
 
-    # Financial & Domain Specific Metrics & Validations
-    billed_total = 0.0
-    paid_total = 0.0
-    adjustment_total = 0.0
-    patient_resp_total = 0.0
-    pended_exposure = 0.0
-
-    if tx_type == "837":
-        claims = parsed_tx.get("claims") or []
-        for c in claims:
-            clm_amt = safe_float(c.get("total_claim_charge_amount"))
-            billed_total += clm_amt
-            line_sum = sum(safe_float(sl.get("charge_amount")) for sl in (c.get("service_lines") or []))
-            balanced = abs(clm_amt - line_sum) < 0.01
-            validations.append({
-                "rule_id": "HIPAA-837-BAL",
-                "scope": f"Claim {c.get('claim_id', '2300')}",
-                "check": "CLM02 Charge vs Sum(SV102) Lines",
-                "expected": f"${clm_amt:,.2f}",
-                "observed": f"${line_sum:,.2f}",
-                "status": "PASS" if balanced else "ERROR",
-            })
-
-    elif tx_type == "835":
-        fin = parsed_tx.get("financial_information") or {}
-        paid_total = safe_float(fin.get("total_payment_amount"))
-        for c in parsed_tx.get("claims") or []:
-            c_billed = safe_float(c.get("total_claim_charge_amount"))
-            c_paid = safe_float(c.get("claim_payment_amount"))
-            c_pat = safe_float(c.get("patient_responsibility_amount"))
-            billed_total += c_billed
-            patient_resp_total += c_pat
-            c_adj = sum(safe_float(a.get("adjustment_amount")) for a in (c.get("adjustments") or []))
-            adjustment_total += c_adj
-            reconciled = abs(c_billed - (c_paid + c_adj)) < 0.01
-            validations.append({
-                "rule_id": "ERA-835-REC",
-                "scope": f"CLP {c.get('patient_control_number', '2100')}",
-                "check": "CLP03 Billed == CLP04 Paid + CAS Adjustments",
-                "expected": f"${c_billed:,.2f}",
-                "observed": f"${c_paid + c_adj:,.2f}",
-                "status": "PASS" if reconciled else "WARN",
-            })
-
-    elif tx_type == "277":
-        req_att = parsed_tx.get("required_attachments") or []
-        for a in req_att:
-            pended_exposure += safe_float(a.get("submitted_charges") or a.get("claim_charge_amount"))
-        if pended_exposure == 0.0:
-            for cs in parsed_tx.get("claim_statuses") or []:
-                for stc in cs.get("status_information") or []:
-                    cat = (stc.get("status_composite") or {}).get("category_code", "")
-                    if str(cat).startswith("R") or stc.get("action_code") == "A4":
-                        pended_exposure += safe_float(stc.get("total_submitted_charges"))
-        if req_att:
-            a0 = req_att[0]
-            validations.append({
-                "rule_id": "STC-277-PEND",
-                "scope": f"STC {a0.get('status_category_code', 'R4')}/{a0.get('action_code', 'A4')}",
-                "check": "Pended Claim Requires Clinical Attachment",
-                "expected": "Complete",
-                "observed": f"PWK {a0.get('attachment_report_type_code', '09')} Required",
-                "status": "ALERT",
-            })
-
-    elif tx_type == "275":
-        clin = parsed_tx.get("attached_clinical_data") or {}
-        clin_ok = bool(clin) and not clin.get("error")
-        allergies = clin.get("allergies") or []
-        meds = clin.get("medications") or []
-        vitals = clin.get("vital_signs") or []
-        validations.append({
-            "rule_id": "HL7-CCDA-21",
-            "scope": "BDS / ClinicalDocument",
-            "check": "HL7 C-CDA R2.1 Structured Body Extraction",
-            "expected": "Valid XML",
-            "observed": (
-                f"{len(meds)} Med, {len(allergies)} Allergy, {len(vitals)} Vitals"
-                if clin_ok
-                else str(clin.get("error") or "Missing C-CDA payload")
-            ),
-            "status": "PASS" if clin_ok else "ERROR",
-        })
-        for alg in allergies:
-            sev = str(alg.get("severity", "")).lower()
-            if "severe" in sev or "anaphylaxis" in str(alg.get("reaction", "")).lower():
-                alg_code = alg.get("code") or alg.get("rxnorm_code") or "Unknown"
-                alg_sub = alg.get("substance") or "Unknown Substance"
-                alg_react = alg.get("reaction") or "Adverse Reaction"
-                alg_sev = alg.get("severity") or "Severe"
-                validations.append({
-                    "rule_id": "CLIN-ALG-SEV",
-                    "scope": f"RxNorm {alg_code}",
-                    "check": f"High-Severity Allergy: {alg_sub}",
-                    "expected": "Screen Contraindication",
-                    "observed": f"{alg_react} ({alg_sev})",
-                    "status": "ALERT",
-                })
-
-    elif tx_type == "271":
-        sub = parsed_tx.get("subscriber") or {}
-        bens = sub.get("eligibility_benefits") or parsed_tx.get("eligibility_benefits") or []
-        active_cov = any(str(b.get("eligibility_code")) == "1" for b in bens)
-        validations.append({
-            "rule_id": "ELIG-271-COV",
-            "scope": "Loop 2110C EB",
-            "check": "Subscriber Active Plan Benefit Verification",
-            "expected": "EB01 = 1 (Active)",
-            "observed": f"{len(bens)} Benefit Rows ({'Active' if active_cov else 'Review'})",
-            "status": "PASS" if active_cov else "WARN",
-        })
-
-    elif tx_type == "270":
-        inqs = parsed_tx.get("inquiries") or (parsed_tx.get("subscriber") or {}).get("inquiries") or []
-        validations.append({
-            "rule_id": "ELIG-270-EQ",
-            "scope": "Loop 2110C EQ",
-            "check": "Service Type Eligibility Inquiry Well-Formed",
-            "expected": ">=1 EQ Segment",
-            "observed": f"{len(inqs)} Service Inquiry",
-            "status": "PASS" if len(inqs) >= 1 else "WARN",
-        })
-
-    elif tx_type == "278":
-        events = parsed_tx.get("events") or []
-        for ev in events:
-            for sv in ev.get("services") or []:
-                billed_total += safe_float(sv.get("charge_amount"))
-            revs = ev.get("review_results") or []
-            approved = any(r.get("action_code") == "A1" for r in revs)
-            auth_num = revs[0].get("review_identification_number", "AUTH") if revs else "PENDING"
-            validations.append({
-                "rule_id": "PA-278-HCR",
-                "scope": "Loop 2000E HCR",
-                "check": "Utilization Management Review Certification",
-                "expected": "A1 Certified",
-                "observed": auth_num,
-                "status": "PASS" if approved else "WARN",
-            })
+    financials = {
+        "billed": 0.0,
+        "paid": 0.0,
+        "adjustments": 0.0,
+        "patient_responsibility": 0.0,
+        "pended_exposure": 0.0,
+    }
+    tx_handler = _TX_TELEMETRY_HANDLERS.get(tx_type)
+    if tx_handler is not None:
+        fin_deltas, tx_validations = tx_handler(parsed_tx)
+        for key, value in fin_deltas.items():
+            financials[key] = value
+        validations.extend(tx_validations)
 
     statuses = {v["status"] for v in validations}
     overall_status = next((lvl for lvl in ("ERROR", "ALERT", "WARN") if lvl in statuses), "PASS")
@@ -402,28 +481,21 @@ def compute_dataset_telemetry(
         "isa_control_number": isa_ctrl or "000000001",
         "gs_version": gs_fields.get("version_release_industry_identifier_code") or first_group.get("version") or "005010",
         "stratum_counts": stratum_counts,
-        "financials": {
-            "billed": round(billed_total, 2),
-            "paid": round(paid_total, 2),
-            "adjustments": round(adjustment_total, 2),
-            "patient_responsibility": round(patient_resp_total, 2),
-            "pended_exposure": round(pended_exposure, 2),
-        },
+        "financials": {k: round(v, 2) for k, v in financials.items()},
         "validation_status": overall_status,
         "validations": validations,
     }
 
 
-def _load_workspace_sample_datasets() -> List[Dict[str, Any]]:
+def _load_workspace_sample_datasets_with_json() -> Tuple[List[Dict[str, Any]], List[str]]:
     """
     Parse all empirical .x12 sample files from sample_data/ in the active workspace
-    to populate cross-transaction charts, provenance citations, and dataset switching.
+    and cache both structured dicts and pre-serialized HTML-safe JSON fragments.
     """
-    global _SAMPLE_CACHE_KEY, _SAMPLE_CACHE_DATA
+    global _SAMPLE_CACHE_KEY, _SAMPLE_CACHE_DATA, _SAMPLE_CACHE_JSON
     from ..engine.base_parser import X12Parser
 
-    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    sample_dir = os.path.join(project_root, "sample_data")
+    sample_dir = _PROJECT_ROOT / "sample_data"
     snapshot: List[Tuple[str, int, int]] = []
     try:
         with os.scandir(sample_dir) as entries:
@@ -432,12 +504,12 @@ def _load_workspace_sample_datasets() -> List[Dict[str, Any]]:
                     st = entry.stat()
                     snapshot.append((entry.name, st.st_mtime_ns, st.st_size))
     except OSError:
-        return []
+        return [], []
 
     cache_key = tuple(sorted(snapshot))
     with _SAMPLE_CACHE_LOCK:
         if _SAMPLE_CACHE_KEY == cache_key:
-            return list(_SAMPLE_CACHE_DATA)
+            return list(_SAMPLE_CACHE_DATA), list(_SAMPLE_CACHE_JSON)
 
     preferred_order = (
         "sample_837_claim.x12",
@@ -452,29 +524,37 @@ def _load_workspace_sample_datasets() -> List[Dict[str, Any]]:
     ordered_files = [f for f in preferred_order if f in present_files] + sorted(present_files - set(preferred_order))
 
     datasets: List[Dict[str, Any]] = []
+    dataset_jsons: List[str] = []
     for idx, fname in enumerate(ordered_files):
-        fpath = os.path.join(sample_dir, fname)
-        rel_path = os.path.relpath(fpath, project_root).replace("\\", "/")
+        fpath = sample_dir / fname
+        rel_path = fpath.relative_to(_PROJECT_ROOT).as_posix()
         try:
-            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                raw_text = f.read()
+            raw_text = fpath.read_text(encoding="utf-8", errors="replace")
             t0 = time.perf_counter()
             parsed = X12Parser.parse(raw_text)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             meta = compute_dataset_telemetry(parsed, raw_x12=raw_text, source_path=rel_path, parse_ms=elapsed_ms)
-            datasets.append({
+            record = {
                 "id": f"ws_{meta['tx_type']}_{idx}",
                 "meta": meta,
                 "parsed_data": parsed,
                 "raw_x12": raw_text,
-            })
+            }
+            datasets.append(record)
+            dataset_jsons.append(_dump_html_json(record))
         except Exception:
             continue
 
     with _SAMPLE_CACHE_LOCK:
         _SAMPLE_CACHE_KEY = cache_key
         _SAMPLE_CACHE_DATA = datasets
-        return list(datasets)
+        _SAMPLE_CACHE_JSON = dataset_jsons
+        return list(datasets), list(dataset_jsons)
+
+
+def _load_workspace_sample_datasets() -> List[Dict[str, Any]]:
+    datasets, _ = _load_workspace_sample_datasets_with_json()
+    return datasets
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -499,7 +579,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       --border: #E7E5E4;
       --text-primary: #1C1917;
       --text-secondary: #787774;
-      --grid-line: #E7E5E4;
 
       /* Semantic Data Visualization Palette (DESIGN.md Section 5) */
       --viz-teal: #0D9488;
@@ -525,7 +604,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       --border: #292A30;
       --text-primary: #ECE8E2;
       --text-secondary: #9A9895;
-      --grid-line: #292A30;
     }
 
     *, *::before, *::after {
@@ -550,7 +628,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     /* Tabular Monospace Enforcement (DESIGN.md Section 4) */
-    .mono, code, pre, table td.num, .kpi-value, .seg-tag, .prov-hash {
+    .mono, code, pre, .kpi-value, .seg-tag {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
     }
@@ -699,7 +777,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       background-color: var(--text-primary);
     }
 
-    /* Segmented Theme Switcher (DESIGN.md Section 3) */
+    /* Segmented Icon-Only Theme Switcher (DESIGN.md Section 3) */
     .theme-switcher {
       display: inline-flex;
       align-items: center;
@@ -712,15 +790,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     .theme-mode-btn {
-      padding: 0 9px;
+      width: 28px;
       height: 26px;
+      padding: 0;
       border: none;
       background: transparent;
       color: var(--text-secondary);
       border-radius: 4px;
-      font-family: var(--font-sans);
-      font-size: 0.75rem;
-      font-weight: 500;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -728,8 +804,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       transition: background-color 0.12s ease, color 0.12s ease;
     }
 
+    .theme-mode-btn svg {
+      display: block;
+      pointer-events: none;
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
     .theme-mode-btn:hover {
       color: var(--text-primary);
+    }
+
+    .theme-mode-btn:focus-visible {
+      outline: 2px solid var(--viz-indigo);
+      outline-offset: -2px;
     }
 
     .theme-mode-btn.active {
@@ -808,7 +901,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     .status-pass { color: var(--viz-emerald); }
     .status-warn { color: var(--viz-amber); }
-    .status-alert, .status-error { color: var(--viz-rose); }
+    .status-alert { color: var(--viz-rose); }
     .status-nominal { color: var(--text-secondary); }
 
     /* ==========================================================================
@@ -1363,11 +1456,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           Parse X12 Stream
         </button>
 
-        <!-- Segmented Theme Selector (DESIGN.md Section 3) -->
+        <!-- Segmented Icon-Only Theme Selector (DESIGN.md Section 3) -->
         <div class="theme-switcher" role="group" aria-label="Theme Mode Selector">
-          <button type="button" id="theme-btn-light" class="theme-mode-btn" title="Light Theme" aria-label="Light Theme" data-theme-mode="light" aria-pressed="false" onclick="setThemeMode('light')">Light</button>
-          <button type="button" id="theme-btn-dark" class="theme-mode-btn" title="Dark Theme" aria-label="Dark Theme" data-theme-mode="dark" aria-pressed="false" onclick="setThemeMode('dark')">Dark</button>
-          <button type="button" id="theme-btn-system" class="theme-mode-btn active" title="System Theme" aria-label="System Theme" data-theme-mode="system" aria-pressed="true" onclick="setThemeMode('system')">System</button>
+          <button type="button" id="theme-btn-light" class="theme-mode-btn" title="Light Theme" aria-label="Light Theme" data-theme-mode="light" aria-pressed="false" onclick="setThemeMode('light')">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+            </svg>
+          </button>
+          <button type="button" id="theme-btn-dark" class="theme-mode-btn" title="Dark Theme" aria-label="Dark Theme" data-theme-mode="dark" aria-pressed="false" onclick="setThemeMode('dark')">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button type="button" id="theme-btn-system" class="theme-mode-btn active" title="System Theme" aria-label="System Theme" data-theme-mode="system" aria-pressed="true" onclick="setThemeMode('system')">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <path d="M8 21h8M12 17v4"></path>
+            </svg>
+          </button>
         </div>
       </div>
     </header>
@@ -1511,9 +1618,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <option value="lisinopril">RxNorm 314076: Lisinopril 20mg (Active Med)</option>
                 <option value="penicillin">RxNorm 70618: Penicillin G (Severe Allergy)</option>
               </select>
-              <button type="button" id="btnToggle3dRenderer" class="mini-btn" onclick="toggle3dRendererMode()" title="Switch Projection Mode">
-                Engine: Auto
-              </button>
               <button type="button" id="btnReset3dCamera" class="mini-btn" onclick="reset3dCamera()">Reset</button>
             </div>
           </div>
@@ -1528,7 +1632,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <span class="legend-item"><span class="legend-swatch" style="background:#D97706"></span>Adjustment</span>
               <span class="legend-item"><span class="legend-swatch" style="background:#E11D48"></span>Alert/Pended</span>
             </div>
-            <span id="mol3dEngineBadge">Renderer: Software Projection Fallback</span>
+            <span id="mol3dEngineBadge">Renderer: 3D Vector Perspective (Software Projection Fallback)</span>
           </div>
         </section>
 
@@ -1545,7 +1649,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <p class="pane-subtitle">Select any raw X12 segment to inspect its 5010 loop context, element values, and mapped JSON subtree</p>
         </div>
         <div class="pane-actions">
-          <input type="text" id="segFilterInput" class="ctrl-input" style="height:28px;width:230px;font-size:0.75rem" onkeyup="filterSegments()" placeholder="Filter segment, code, or loop...">
+          <input type="text" id="segFilterInput" class="ctrl-input" style="height:28px;width:230px;font-size:0.75rem" oninput="filterSegments()" placeholder="Filter segment, code, or loop...">
         </div>
       </div>
 
@@ -1830,7 +1934,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const THEME_TOKENS = {
       light: {
-        bgPage: '#FAFAF9',
         bgSurface: '#FFFFFF',
         border: '#E7E5E4',
         textPrimary: '#1C1917',
@@ -1838,7 +1941,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         gridLine: '#E7E5E4'
       },
       dark: {
-        bgPage: '#0D0E11',
         bgSurface: '#16171D',
         border: '#292A30',
         textPrimary: '#ECE8E2',
@@ -1847,6 +1949,81 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     };
 
+    const THEME_MODES = ['light', 'dark', 'system'];
+    const LOOP_STRATA = ['Envelope', 'Header', 'Loop 1000/2000', 'Loop 2010 Entities', 'Loop 2300/2100 Core', 'Loop 2400/Clinical'];
+    const LOOP_STRATA_SHORT = ['Envelope', 'Header', '1000/2000', '2010 Entity', '2300/2100', '2400/Clin'];
+    const HEATMAP_FILTER_BY_STRATUM = {
+      'Envelope': 'Envelope',
+      'Header': 'Header',
+      'Loop 1000/2000': '2000',
+      'Loop 2010 Entities': '2010',
+      'Loop 2300/2100 Core': '2',
+      'Loop 2400/Clinical': ''
+    };
+    const SEGMENT_STRATUM_MAP = (() => {
+      const m = {};
+      [
+        ['Envelope', ['ISA', 'GS', 'ST', 'SE', 'GE', 'IEA']],
+        ['Header', ['BHT', 'BPR', 'TRN', 'BGN', 'DTM', 'CUR']],
+        ['Loop 1000/2000', ['HL', 'PRV', 'SBR', 'PAT', 'INS']],
+        ['Loop 2010 Entities', ['NM1', 'N1', 'N3', 'N4', 'PER', 'DMG', 'REF']],
+        ['Loop 2300/2100 Core', ['CLM', 'CLP', 'HI', 'DTP', 'EB', 'EQ', 'UM', 'HCR', 'STC', 'PLB']]
+      ].forEach(([stratum, ids]) => ids.forEach(id => { m[id] = stratum; }));
+      return m;
+    })();
+    const SEG_TONE_CLASS = (() => {
+      const m = {};
+      [
+        ['tone-teal', ['ISA', 'GS', 'ST', 'SE', 'GE', 'IEA', 'CLM', 'SV1', 'SV2', 'EB', 'EQ', 'UM']],
+        ['tone-emerald', ['CLP', 'BPR', 'TRN', 'SVC', 'HCR']],
+        ['tone-indigo', ['NM1', 'N1', 'N3', 'N4', 'DMG', 'HI', 'BDS', 'BIN', 'CAT']],
+        ['tone-rose', ['STC', 'PWK']],
+        ['tone-amber', ['CAS', 'PLB']]
+      ].forEach(([tone, ids]) => ids.forEach(id => { m[id] = tone; }));
+      return m;
+    })();
+    const CHART_MODE_BTN_IDS = { active: 'chartModeActive', financial: 'chartModeFinancial', telemetry: 'chartModeTelemetry' };
+    const EB_BAR_META = {
+      'C': { label: 'Deductible', color: PALETTE.amber },
+      'B': { label: 'Copayment', color: PALETTE.teal },
+      'G': { label: 'Out-of-Pocket', color: PALETTE.indigo }
+    };
+    const STC_270_LABELS = {
+      '30': 'Health Benefit Plan Coverage',
+      '98': 'Professional (Physician) Office Visit',
+      '35': 'Dental Care',
+      '47': 'Hospital Inpatient / Outpatient',
+      '88': 'Pharmacy Coverage',
+      'AL': 'Vision (Optometry)',
+      'MH': 'Mental Health',
+      'UC': 'Urgent Care'
+    };
+    const FALLBACK_CLP_STATUS = { '1': 'Processed as Primary', '2': 'Processed as Secondary', '4': 'Denied', '22': 'Reversal' };
+    const FALLBACK_CAS_GROUP = { 'CO': 'Contractual Obligations', 'PR': 'Patient Responsibility', 'OA': 'Other Adjustments', 'PI': 'Payer Initiated Reductions' };
+    const FALLBACK_PWK_NAMES = { '09': 'Progress Notes', 'AS': 'Admission Summary', 'B2': 'Prescription', 'DG': 'Diagnostic Report', 'DS': 'Discharge Summary', 'OB': 'Operative Note', 'OZ': 'Support Data for Claim' };
+    const FALLBACK_EB_NAMES = { '1': 'Active Coverage', 'A': 'Co-Insurance', 'B': 'Co-Payment', 'C': 'Deductible', 'F': 'Limitations', 'G': 'Out of Pocket (Stop Loss)', '6': 'Inactive' };
+    const FALLBACK_HCR_ACTIONS = { 'A1': 'Certified in Total', 'A2': 'Certified - Partial', 'A3': 'Not Certified', 'A4': 'Pended', 'CT': 'Contact Payer' };
+    const FALLBACK_TX_NAMES = {
+      '837': 'Health Care Claim (837)',
+      '835': 'Electronic Remittance Advice (835)',
+      '277': 'Health Care Claim Status Request (277)',
+      '275': 'Patient Information & C-CDA Attachment (275)',
+      '271': 'Eligibility & Benefit Response (271)',
+      '270': 'Eligibility & Benefit Inquiry (270)',
+      '278': 'Prior Authorization Review (278)'
+    };
+    const TAB_VISIBLE_SECTIONS = {
+      studio: ['studioVisualsGroup', 'tab-explorer', 'tab-overview'],
+      explorer: ['tab-explorer'],
+      overview: ['tab-overview'],
+      clinical: ['tab-clinical'],
+      raw_edi: ['tab-raw_edi'],
+      json: ['tab-json'],
+      mapping_guide: ['tab-mapping_guide']
+    };
+    const ALL_SECTION_IDS = ['studioVisualsGroup', 'tab-explorer', 'tab-overview', 'tab-clinical', 'tab-raw_edi', 'tab-json', 'tab-mapping_guide'];
+    const MAX_LIVE_DATASETS = 50;
+
     let ACTIVE_DATASET_IDX = BUNDLE.active_index || 0;
     let CURRENT_DATASET = BUNDLE.datasets[ACTIVE_DATASET_IDX] || BUNDLE.datasets[0];
     let CURRENT_DATA = CURRENT_DATASET.parsed_data;
@@ -1854,9 +2031,43 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     let ALL_SEGMENTS = [];
     let SELECTED_SEG_INDEX = 0;
+    let LAST_SEG_FILTER_QUERY = '';
+    let CURRENT_GRAPH = null;
+    let CURRENT_PARTNERS = null;
     let CHART_MODE = 'active';
     let CHART_HIT_BOXES = [];
     let PENDING_UPLOAD_FILENAME = '';
+    let TOOLTIP_EL = null;
+    let NODE_MAP_GROUP_EL = null;
+    let HOVER_RECT_3D = null;
+    let HOVER_RECT_CHART = null;
+    let STUDIO_RAF_ID = 0;
+
+    function getPrimaryTransaction(data, meta) {
+      const firstGroup = (data && data.functional_groups && data.functional_groups[0]) || {};
+      const firstTx = (firstGroup.transaction_sets && firstGroup.transaction_sets[0]) || {};
+      const parsedTx = firstTx.parsed_transaction || {};
+      const txType = firstTx.transaction_type || (meta && meta.tx_type) || 'X12';
+      return { firstGroup, firstTx, parsedTx, txType };
+    }
+
+    function formatBenefitTerm(b) {
+      if (b.monetary_amount !== null && b.monetary_amount !== undefined) {
+        return '$' + Number(b.monetary_amount).toFixed(2);
+      }
+      if (b.percent !== null && b.percent !== undefined && b.percent !== '') {
+        const pct = Number(b.percent);
+        return (pct <= 1 ? pct * 100 : pct).toFixed(0) + '%';
+      }
+      return 'Active Coverage';
+    }
+
+    function renderStudioVisuals({ includeHeatmap = true } = {}) {
+      renderFinancialChart();
+      if (includeHeatmap) renderHeatmapMatrix();
+      renderRelationshipNodeMap(false, CURRENT_GRAPH);
+      request3dRender();
+    }
 
     /* Segment Knowledge Base */
     const SEGMENT_KB = {
@@ -1924,7 +2135,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function applyThemeMode(mode, persist = true, rerender = true) {
-      CURRENT_THEME_MODE = ['light', 'dark', 'system'].includes(mode) ? mode : 'system';
+      CURRENT_THEME_MODE = THEME_MODES.includes(mode) ? mode : 'system';
       if (persist) {
         try { localStorage.setItem(STORAGE_KEY_THEME, CURRENT_THEME_MODE); } catch (_) {}
       }
@@ -1935,7 +2146,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       root.classList.remove('light', 'dark');
       root.classList.add(effective);
 
-      ['light', 'dark', 'system'].forEach(m => {
+      THEME_MODES.forEach(m => {
         const btn = document.getElementById(`theme-btn-${m}`);
         if (btn) {
           const isActive = m === CURRENT_THEME_MODE;
@@ -1946,10 +2157,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (!rerender) return;
       // Re-render theme-aware visualizations without resetting camera, pan/zoom, or scroll
-      renderFinancialChart();
-      renderHeatmapMatrix();
-      renderRelationshipNodeMap(false);
-      request3dRender();
+      renderStudioVisuals();
     }
 
     function setThemeMode(mode) {
@@ -1987,13 +2195,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function autoSelect3dModelForDataset(data, meta) {
-      const txType = meta.tx_type || 'X12';
-      const clin = (((((data.functional_groups || [])[0] || {}).transaction_sets || [])[0] || {}).parsed_transaction || {}).attached_clinical_data || {};
+      const { parsedTx, txType } = getPrimaryTransaction(data, meta);
+      const clin = parsedTx.attached_clinical_data || {};
       if (txType === '275' && clin && Object.keys(clin).length > 0) {
         const meds = clin.medications || [];
         const algs = clin.allergies || [];
         const hasLisinopril = meds.some(m => String(m.rxnorm_code || '') === '314076' || /lisinopril/i.test(m.medication_name || ''));
-        const hasPenicillin = algs.some(a => String(a.code || a.rxnorm_code || '') === '70618' || /penicillin/i.test(a.substance || ''));
+        const hasPenicillin = algs.some(a => String(a.code || '') === '70618' || /penicillin/i.test(a.substance || ''));
         if (hasLisinopril) MOL_STATE.modelKey = 'lisinopril';
         else if (hasPenicillin) MOL_STATE.modelKey = 'penicillin';
         else MOL_STATE.modelKey = 'x12_lattice';
@@ -2048,6 +2256,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       buildSegmentIndex(CURRENT_DATA, CURRENT_RAW_EDI);
+      const { parsedTx } = getPrimaryTransaction(CURRENT_DATA, meta);
+      CURRENT_PARTNERS = resolveTradingPartners(parsedTx);
+      CURRENT_GRAPH = buildGraphNodesAndEdges(CURRENT_DATA, meta, CURRENT_PARTNERS);
+
       renderMetrics(CURRENT_DATA, meta);
       renderValidationAndProvenance();
       renderEnvelopes(CURRENT_DATA, meta);
@@ -2056,8 +2268,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderClinicalSection(CURRENT_DATA, meta);
       renderRawEdi(CURRENT_RAW_EDI, meta);
       renderJsonTree(CURRENT_DATA, meta);
-      renderMappingSpec(CURRENT_DATA, meta);
+      renderMappingSpec(meta);
 
+      renderSegmentList(ALL_SEGMENTS);
+      LAST_SEG_FILTER_QUERY = '';
       filterSegments(true);
       const safeIdx = Math.min(prevSegIdx, Math.max(ALL_SEGMENTS.length - 1, 0));
       if (ALL_SEGMENTS.length > 0) {
@@ -2071,23 +2285,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       renderFinancialChart();
       renderHeatmapMatrix();
-      const graph = buildGraphNodesAndEdges(CURRENT_DATA, meta);
-      renderRelationshipNodeMap(!preserveSelection, graph);
-      buildX12LatticeModel(graph);
+      renderRelationshipNodeMap(!preserveSelection, CURRENT_GRAPH);
+      buildX12LatticeModel(CURRENT_GRAPH);
       sync3dLegendAndSubtitle();
       request3dRender();
     }
 
     /* ==========================================================================
-       KPI TELEMETRY STRIP (DESIGN.md Section 4 & 5) - 100% EMPIRICAL STREAM DATA
+       KPI TELEMETRY STRIP (DESIGN.md Section 4 & 5)
        ========================================================================== */
     function renderMetrics(data, meta) {
       const bar = document.getElementById('metricsBar');
       const summary = data.summary || {};
-      const firstGroup = (data.functional_groups || [])[0] || {};
-      const firstTx = (firstGroup.transaction_sets || [])[0] || {};
-      const parsedTx = firstTx.parsed_transaction || {};
-      const txType = firstTx.transaction_type || meta.tx_type || 'X12';
+      const { firstTx, parsedTx, txType } = getPrimaryTransaction(data, meta);
       const finMeta = meta.financials || { billed: 0, paid: 0, adjustments: 0, patient_responsibility: 0, pended_exposure: 0 };
 
       const cells = [];
@@ -2120,7 +2330,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const paid = parseFloat(fin.total_payment_amount) || finMeta.paid || 0;
         const claims = parsedTx.claims || [];
         const coWriteOff = Math.max(0, (finMeta.adjustments || 0) - (finMeta.patient_responsibility || 0));
-        cells.push({ label: 'Payment Total', val: `$${paid.toFixed(2)}`, tone: 'tone-emerald', sub: `Method: ${fin.payment_method_code || fin.payment_method || 'ACH'}` });
+        cells.push({ label: 'Payment Total', val: `$${paid.toFixed(2)}`, tone: 'tone-emerald', sub: `Method: ${fin.payment_method || 'ACH'}` });
         cells.push({ label: 'Contractual Write-Off', val: `$${coWriteOff.toFixed(2)}`, tone: 'tone-indigo', sub: `CARC Adjustments (${claims.length} Claim${claims.length === 1 ? '' : 's'})` });
         cells.push({ label: 'Patient Responsibility', val: `$${(finMeta.patient_responsibility || 0).toFixed(2)}`, tone: 'tone-amber', sub: 'Deductible + Coinsurance' });
       } else if (txType === '277') {
@@ -2154,9 +2364,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         cells.push({ label: 'Cost Sharing', val: costParts.join(' / ') || `${bens.length} Terms`, tone: 'tone-amber', sub: coinsBen ? `${(Number(coinsBen.percent) * 100).toFixed(0)}% Coinsurance` : 'Loop 2110C Schedule' });
       } else if (txType === '270') {
         const sub = parsedTx.subscriber || {};
-        const inqs = (sub.inquiries && sub.inquiries.length ? sub.inquiries : parsedTx.inquiries) || [];
+        const inqs = parsedTx.inquiries || [];
         const eqSegs = ALL_SEGMENTS.filter(s => s.segment_id === 'EQ');
-        const eqCodes = inqs.length ? inqs.map(q => q.service_type_code || q.code).filter(Boolean) : eqSegs.map(s => s.elements[0]).filter(Boolean);
+        const eqCodes = inqs.length ? inqs.map(q => q.service_type_code).filter(Boolean) : eqSegs.map(s => s.elements[0]).filter(Boolean);
         cells.push({ label: 'Service Inquiries', val: `${Math.max(inqs.length, eqSegs.length)} EQ Loop${Math.max(inqs.length, eqSegs.length) === 1 ? '' : 's'}`, tone: 'tone-emerald', sub: `Member: ${sub.identification_code || 'Inquiry'}` });
         cells.push({ label: 'Inquiry Mode', val: 'Real-Time (EQ)', tone: 'tone-teal', sub: `${meta.gs_version || '005010X279A1'}` });
         cells.push({ label: 'Service Types', val: eqCodes.length ? `Types ${eqCodes.join(', ')}` : 'General (30)', tone: 'tone-amber', sub: 'Loop 2110C Verification' });
@@ -2166,14 +2376,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const revs = ev0.review_results || [];
         const svcs = ev0.services || [];
         const diags = (ev0.diagnoses || []).map(d => d.code).filter(Boolean);
-        const procCodes = svcs.map(s => (s.procedure && (s.procedure.procedure_code || s.procedure.code)) || s.procedure_code).filter(Boolean);
+        const procCodes = svcs.map(s => s.procedure && s.procedure.code).filter(Boolean);
         const hiFallback = diags.length ? diags : ALL_SEGMENTS.filter(s => s.segment_id === 'HI').flatMap(s => s.elements.map(el => (el.split(':')[1] || ''))).filter(Boolean);
         const svFallback = procCodes.length ? procCodes : ALL_SEGMENTS.filter(s => s.segment_id === 'SV1' || s.segment_id === 'SV2').map(s => ((s.elements[0] || '').split(':')[1] || s.elements[0])).filter(Boolean);
         cells.push({ label: 'Review Decision', val: (revs[0] && (revs[0].approval_status || revs[0].action_description || `HCR*${revs[0].action_code}`)) || `UM*${ev0.request_category_code || 'SC'}`, tone: 'tone-emerald', sub: (revs[0] && revs[0].review_identification_number) || 'Loop 2000E Review' });
         cells.push({ label: 'Authorized Amount', val: `$${(finMeta.billed || 0).toFixed(2)}`, tone: 'tone-teal', sub: svFallback.length ? `CPT ${svFallback.join(', ')}` : `${evs.length} Review Event` });
         cells.push({ label: 'Clinical Basis', val: hiFallback.length ? hiFallback.join(', ') : `${ALL_SEGMENTS.length} Segs`, tone: 'tone-indigo', sub: 'Loop 2000E HI Diagnoses' });
       } else {
-        const partners = resolveTradingPartners(parsedTx);
+        const partners = CURRENT_PARTNERS || resolveTradingPartners(parsedTx);
         const distinctSegs = new Set(ALL_SEGMENTS.map(s => s.segment_id)).size;
         cells.push({ label: 'Distinct Segments', val: `${distinctSegs} Types`, tone: 'tone-indigo', sub: `Control #${firstTx.transaction_set_control_number || '0001'}` });
         cells.push({ label: 'Primary Entity', val: (partners.provider && partners.provider._displayName) || (partners.payer && partners.payer._displayName) || 'Interchange', tone: 'tone-teal', sub: `ISA #${meta.isa_control_number}` });
@@ -2202,8 +2412,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
        ========================================================================== */
     function setChartMode(mode) {
       CHART_MODE = mode;
-      ['active', 'financial', 'telemetry'].forEach(m => {
-        const id = m === 'active' ? 'chartModeActive' : (m === 'financial' ? 'chartModeFinancial' : 'chartModeTelemetry');
+      Object.entries(CHART_MODE_BTN_IDS).forEach(([m, id]) => {
         const btn = document.getElementById(id);
         if (btn) btn.classList.toggle('active', mode === m);
       });
@@ -2212,10 +2421,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function buildActiveStreamChartSpec() {
       const meta = CURRENT_DATASET.meta;
-      const fg = (CURRENT_DATA.functional_groups || [])[0] || {};
-      const ts = (fg.transaction_sets || [])[0] || {};
-      const tx = ts.parsed_transaction || {};
-      const txType = ts.transaction_type || meta.tx_type || 'X12';
+      const { parsedTx: tx, txType } = getPrimaryTransaction(CURRENT_DATA, meta);
       const fin = meta.financials || { billed: 0, paid: 0, adjustments: 0, patient_responsibility: 0, pended_exposure: 0 };
 
       if (txType === '837') {
@@ -2225,7 +2431,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           { label: 'Total Billed', val: fin.billed || parseFloat(c0.total_claim_charge_amount || 0), color: PALETTE.teal, sub: `Claim ${c0.claim_id || 'CLM'}` }
         ];
         (c0.service_lines || []).slice(0, 4).forEach((sl, idx) => {
-          const code = (sl.procedure && (sl.procedure.procedure_code || sl.procedure.code)) || `Line ${idx + 1}`;
+          const code = (sl.procedure && sl.procedure.code) || `Line ${idx + 1}`;
           bars.push({
             label: `CPT ${code}`,
             val: parseFloat(sl.charge_amount || 0),
@@ -2255,9 +2461,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           { label: 'Patient Resp', val: fin.patient_responsibility || parseFloat(c0.patient_responsibility_amount || 0), color: PALETTE.amber, sub: 'Deductible/Coins (CAS*PR)' }
         ];
         (c0.service_lines || []).slice(0, 2).forEach(sl => {
-          const code = (sl.procedure && (sl.procedure.code || sl.procedure.procedure_code)) || sl.procedure_code || 'SVC';
-          const linePaid = parseFloat(sl.line_payment_amount ?? sl.payment_amount ?? sl.line_item_provider_payment_amount ?? 0) || 0;
-          const lineChg = parseFloat(sl.line_charge_amount ?? sl.charge_amount ?? sl.line_item_charge_amount ?? 0) || 0;
+          const code = (sl.procedure && sl.procedure.code) || 'SVC';
+          const linePaid = parseFloat(sl.line_payment_amount ?? 0) || 0;
+          const lineChg = parseFloat(sl.line_charge_amount ?? 0) || 0;
           bars.push({ label: `Paid ${code}`, val: linePaid, color: PALETTE.teal, sub: `Line Paid (Billed $${lineChg.toFixed(0)})` });
         });
         return {
@@ -2272,7 +2478,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (txType === '277') {
         const reqs = tx.required_attachments || [];
         const r0 = reqs[0] || {};
-        const holdAmt = fin.pended_exposure || parseFloat(r0.submitted_charges || r0.claim_charge_amount || 0);
+        const holdAmt = fin.pended_exposure || parseFloat(r0.submitted_charges || 0);
         if (holdAmt > 0) {
           return {
             title: `X12 277 Pended Claim Exposure & Hold Status`,
@@ -2311,13 +2517,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const sub = tx.subscriber || {};
         const bens = sub.eligibility_benefits || tx.eligibility_benefits || [];
         const monetaryBars = [];
-        bens.forEach((b, i) => {
+        bens.forEach(b => {
           if (b.monetary_amount !== null && b.monetary_amount !== undefined && !isNaN(Number(b.monetary_amount))) {
-            const codeLbl = b.eligibility_code === 'C' ? 'Deductible' : (b.eligibility_code === 'B' ? 'Copayment' : (b.eligibility_code === 'G' ? 'Out-of-Pocket' : `EB*${b.eligibility_code}`));
+            const ebMeta = EB_BAR_META[b.eligibility_code] || { label: `EB*${b.eligibility_code}`, color: PALETTE.indigo };
             monetaryBars.push({
-              label: `${codeLbl} (${b.service_type_code || '30'})`,
+              label: `${ebMeta.label} (${b.service_type_code || '30'})`,
               val: Number(b.monetary_amount),
-              color: b.eligibility_code === 'C' ? PALETTE.amber : (b.eligibility_code === 'B' ? PALETTE.teal : PALETTE.indigo),
+              color: ebMeta.color,
               sub: b.eligibility_description || 'Benefit Monetary Term'
             });
           }
@@ -2366,6 +2572,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           { label: 'Detail/Clin', val: sc['Loop 2400/Clinical'] || 0, color: PALETTE.rose, sub: 'SV1 / SVC / CAS / PWK / BDS' }
         ]
       };
+    }
+
+    function pushSvgGridlines(parts, pad, pw, ph, maxVal, steps, tok, formatLabel) {
+      for (let i = 0; i <= steps; i++) {
+        const v = (maxVal / steps) * i;
+        const y = Math.round(pad.top + ph - (i / steps) * ph) + 0.5;
+        parts.push(`<line x1="${pad.left}" y1="${y}" x2="${pad.left + pw}" y2="${y}" stroke="${tok.gridLine}" stroke-width="1"/>`);
+        parts.push(`<text x="${pad.left - 8}" y="${y + 3.5}" text-anchor="end" fill="${tok.textSecondary}" font-family="'Geist Mono', monospace" font-size="10.5" font-weight="500">${escapeHtml(formatLabel(v))}</text>`);
+      }
     }
 
     function renderFinancialChart() {
@@ -2431,15 +2646,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         const rawMax = Math.max(...bars.map(b => b.val), isCurrency ? 100 : 4);
         const maxVal = rawMax * 1.15;
-        const steps = 4;
-
-        for (let i = 0; i <= steps; i++) {
-          const v = (maxVal / steps) * i;
-          const y = Math.round(pad.top + ph - (i / steps) * ph) + 0.5;
-          const axisLabel = isCurrency ? `$${Math.round(v)}` : `${Math.round(v)}`;
-          parts.push(`<line x1="${pad.left}" y1="${y}" x2="${pad.left + pw}" y2="${y}" stroke="${tok.gridLine}" stroke-width="1"/>`);
-          parts.push(`<text x="${pad.left - 8}" y="${y + 3.5}" text-anchor="end" fill="${tok.textSecondary}" font-family="'Geist Mono', monospace" font-size="10.5" font-weight="500">${escapeHtml(axisLabel)}</text>`);
-        }
+        pushSvgGridlines(parts, pad, pw, ph, maxVal, 4, tok, v => (isCurrency ? `$${Math.round(v)}` : `${Math.round(v)}`));
 
         const slotW = pw / Math.max(bars.length, 1);
         const barW = Math.min(46, slotW * 0.54);
@@ -2480,14 +2687,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         const maxSegs = Math.max(36, ...items.map(d => d.segs)) * 1.12;
         const maxMs = Math.max(1.0, ...items.map(d => d.ms)) * 1.25;
-        const steps = 4;
-
-        for (let i = 0; i <= steps; i++) {
-          const v = (maxSegs / steps) * i;
-          const y = Math.round(pad.top + ph - (i / steps) * ph) + 0.5;
-          parts.push(`<line x1="${pad.left}" y1="${y}" x2="${pad.left + pw}" y2="${y}" stroke="${tok.gridLine}" stroke-width="1"/>`);
-          parts.push(`<text x="${pad.left - 8}" y="${y + 3.5}" text-anchor="end" fill="${tok.textSecondary}" font-family="'Geist Mono', monospace" font-size="10.5" font-weight="500">${Math.round(v)}s</text>`);
-        }
+        pushSvgGridlines(parts, pad, pw, ph, maxSegs, 4, tok, v => `${Math.round(v)}s`);
 
         const slotW = pw / Math.max(items.length, 1);
         const barW = Math.min(36, slotW * 0.5);
@@ -2538,20 +2738,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       ];
     }
 
-    function interpolateHeatmapColor(norm, bgSurfaceHex) {
-      if (norm <= 0) return { bg: bgSurfaceHex, fg: 'var(--text-secondary)' };
-      const c0 = hexToRgb(bgSurfaceHex);
-      const c1 = hexToRgb(PALETTE.teal);
-      const c2 = hexToRgb(PALETTE.indigo);
-      const c3 = hexToRgb(PALETTE.rose);
+    const HEATMAP_STOP_TEAL = hexToRgb(PALETTE.teal);
+    const HEATMAP_STOP_INDIGO = hexToRgb(PALETTE.indigo);
+    const HEATMAP_STOP_ROSE = hexToRgb(PALETTE.rose);
 
+    function interpolateHeatmapColor(norm, bgSurfaceHex, c0) {
+      if (norm <= 0) return { bg: bgSurfaceHex, fg: 'var(--text-secondary)' };
       let rgb;
       if (norm < 0.38) {
-        rgb = lerpRgb(c0, c1, Math.max(0.22, norm / 0.38));
+        rgb = lerpRgb(c0, HEATMAP_STOP_TEAL, Math.max(0.22, norm / 0.38));
       } else if (norm < 0.72) {
-        rgb = lerpRgb(c1, c2, (norm - 0.38) / 0.34);
+        rgb = lerpRgb(HEATMAP_STOP_TEAL, HEATMAP_STOP_INDIGO, (norm - 0.38) / 0.34);
       } else {
-        rgb = lerpRgb(c2, c3, (norm - 0.72) / 0.28);
+        rgb = lerpRgb(HEATMAP_STOP_INDIGO, HEATMAP_STOP_ROSE, (norm - 0.72) / 0.28);
       }
       const lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
       return {
@@ -2564,13 +2763,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const container = document.getElementById('heatmapContainer');
       if (!container) return;
       const tok = getActiveTokens();
-      const strata = ['Envelope', 'Header', 'Loop 1000/2000', 'Loop 2010 Entities', 'Loop 2300/2100 Core', 'Loop 2400/Clinical'];
-      const shortLabels = ['Envelope', 'Header', '1000/2000', '2010 Entity', '2300/2100', '2400/Clin'];
+      const baseRgb = hexToRgb(tok.bgSurface);
 
       let maxCell = 1;
       let grandTotal = 0;
       BUNDLE.datasets.forEach(ds => {
-        strata.forEach(st => {
+        LOOP_STRATA.forEach(st => {
           const c = (ds.meta.stratum_counts && ds.meta.stratum_counts[st]) || 0;
           grandTotal += c;
           if (c > maxCell) maxCell = c;
@@ -2588,7 +2786,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       let html = `<table class="heatmap-matrix" aria-label="Loop Stratum Concentration Matrix"><thead><tr><th class="row-hdr">Tx / File</th>`;
-      shortLabels.forEach(lbl => { html += `<th>${lbl}</th>`; });
+      LOOP_STRATA_SHORT.forEach(lbl => { html += `<th>${lbl}</th>`; });
       html += `</tr></thead><tbody>`;
 
       BUNDLE.datasets.forEach((ds, dIdx) => {
@@ -2597,10 +2795,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const prefix = isCurrent ? '> ' : '';
         const shortFile = ds.meta.filename.replace('sample_', '').replace('.x12', '').slice(0, 18);
         html += `<tr><th class="row-hdr" style="${marker};cursor:pointer" onclick="selectWorkspaceDataset(${dIdx}, true, false)">${prefix}${escapeHtml(ds.meta.tx_type)} <span style="opacity:0.7">${escapeHtml(shortFile)}</span></th>`;
-        strata.forEach(st => {
+        LOOP_STRATA.forEach(st => {
           const val = (ds.meta.stratum_counts && ds.meta.stratum_counts[st]) || 0;
-          const norm = val / maxCell;
-          const col = interpolateHeatmapColor(norm, tok.bgSurface);
+          const col = interpolateHeatmapColor(val / maxCell, tok.bgSurface, baseRgb);
           const cellOutline = isCurrent ? `box-shadow:inset 0 0 0 1px ${PALETTE.teal};` : '';
           html += `<td class="hm-cell" style="background-color:${col.bg};color:${col.fg};${cellOutline}" onclick="onHeatmapCellClick(${dIdx}, '${st}')" title="${escapeHtml(ds.meta.filename)} | ${st}: ${val} segment(s)">${val}</td>`;
         });
@@ -2615,15 +2812,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       selectWorkspaceDataset(dsIdx, true, true);
       const qInput = document.getElementById('segFilterInput');
       if (qInput) {
-        const mapFilter = {
-          'Envelope': 'Envelope',
-          'Header': 'Header',
-          'Loop 1000/2000': '2000',
-          'Loop 2010 Entities': '2010',
-          'Loop 2300/2100 Core': '2',
-          'Loop 2400/Clinical': ''
-        };
-        qInput.value = mapFilter[stratum] || '';
+        qInput.value = HEATMAP_FILTER_BY_STRATUM[stratum] || '';
         filterSegments();
       }
     }
@@ -2631,7 +2820,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     /* ==========================================================================
        SVG INTERACTIVE RELATIONSHIP NODE MAP - DETERMINISTIC DAG + PAN/ZOOM
        ========================================================================== */
-    const NODE_MAP_STATE = { scale: 1, tx: 0, ty: 0, dragging: false, startX: 0, startY: 0 };
+    const NODE_MAP_STATE = { scale: 1, tx: 0, ty: 0, dragging: false, startX: 0, startY: 0, rafPending: false };
 
     function resetNodeMapTransform() {
       NODE_MAP_STATE.scale = 1;
@@ -2646,17 +2835,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function applyNodeMapTransform() {
-      const g = document.getElementById('nodeMapGraphGroup');
+      const g = NODE_MAP_GROUP_EL || (NODE_MAP_GROUP_EL = document.getElementById('nodeMapGraphGroup'));
       if (g) {
         g.setAttribute('transform', `translate(${NODE_MAP_STATE.tx.toFixed(1)}, ${NODE_MAP_STATE.ty.toFixed(1)}) scale(${NODE_MAP_STATE.scale.toFixed(3)})`);
       }
+    }
+
+    function scheduleNodeMapTransform() {
+      if (NODE_MAP_STATE.rafPending) return;
+      NODE_MAP_STATE.rafPending = true;
+      requestAnimationFrame(() => {
+        NODE_MAP_STATE.rafPending = false;
+        applyNodeMapTransform();
+      });
     }
 
     function pickEntity(...candidates) {
       for (const cand of candidates) {
         if (!cand || typeof cand !== 'object') continue;
         const o = (cand.subscriber_name && typeof cand.subscriber_name === 'object') ? cand.subscriber_name : cand;
-        const rawLast = o.name_last_or_organization || o.name || o.name_last || '';
+        const rawLast = o.name_last_or_organization || o.name || '';
         const rawFirst = o.name_first || '';
         const idCode = o.identification_code || '';
         if (!rawLast && !rawFirst && !idCode) continue;
@@ -2704,13 +2902,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
     }
 
-    function buildGraphNodesAndEdges(data, meta) {
+    function buildGraphNodesAndEdges(data, meta, precomputedPartners = null) {
       const nodes = [];
       const edges = [];
-      const fg = (data.functional_groups || [])[0] || {};
-      const ts = (fg.transaction_sets || [])[0] || {};
-      const tx = ts.parsed_transaction || {};
-      const txType = ts.transaction_type || meta.tx_type || 'X12';
+      const { parsedTx: tx, txType } = getPrimaryTransaction(data, meta);
 
       // Column 0: Envelope Root
       nodes.push({ id: 'n_isa', col: 0, label: `ISA #${meta.isa_control_number.slice(-4)}`, sub: 'Interchange', color: PALETTE.teal, segId: 'ISA' });
@@ -2718,7 +2913,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       edges.push({ from: 'n_isa', to: 'n_st', color: PALETTE.teal });
 
       // Column 2: Trading Partner Entities
-      const partners = resolveTradingPartners(tx);
+      const partners = precomputedPartners || CURRENT_PARTNERS || resolveTradingPartners(tx);
       const entList = [
         { id: 'n_ent_0', obj: partners.payer, role: 'Payer / Source' },
         { id: 'n_ent_1', obj: partners.provider, role: 'Provider / Submitter' },
@@ -2745,7 +2940,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           edges.push({ from: provNodeId, to: cid, color: PALETTE.emerald });
           (c.service_lines || []).forEach((sl, li) => {
             const lid = `n_sl_${ci}_${li}`;
-            const code = (sl.procedure && (sl.procedure.procedure_code || sl.procedure.code)) || 'SV1';
+            const code = (sl.procedure && sl.procedure.code) || 'SV1';
             nodes.push({ id: lid, col: 4, label: `CPT ${code}`, sub: `$${parseFloat(sl.charge_amount || 0).toFixed(0)}`, color: PALETTE.teal, segId: 'SV1' });
             edges.push({ from: cid, to: lid, color: PALETTE.teal });
           });
@@ -2795,7 +2990,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else if (txType === '271' || txType === '270') {
         const sub = tx.subscriber || {};
         const bens = sub.eligibility_benefits || tx.eligibility_benefits || [];
-        const inqs = (sub.inquiries && sub.inquiries.length ? sub.inquiries : tx.inquiries) || [];
+        const inqs = tx.inquiries || [];
         if (bens.length > 0) {
           bens.slice(0, 4).forEach((b, bi) => {
             const bid = `n_eb_${bi}`;
@@ -2807,7 +3002,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const eqItems = inqs.length ? inqs : ALL_SEGMENTS.filter(s => s.segment_id === 'EQ').map(s => ({ service_type_code: s.elements[0] || '30', service_type_description: 'Service Inquiry' }));
           (eqItems.length ? eqItems : [{ service_type_code: '30', service_type_description: 'Benefit Inquiry' }]).slice(0, 4).forEach((q, qi) => {
             const qid = `n_eq_${qi}`;
-            const code = q.service_type_code || q.code || '30';
+            const code = q.service_type_code || '30';
             nodes.push({ id: qid, col: 3, label: `EQ*${code}`, sub: String(q.service_type_description || 'Benefit Inquiry').slice(0, 16), color: PALETTE.teal, segId: 'EQ' });
             edges.push({ from: ptNodeId !== 'n_st' ? ptNodeId : provNodeId, to: qid, color: PALETTE.teal });
           });
@@ -2824,7 +3019,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           });
           (ev.services || []).slice(0, 2).forEach((sv, si) => {
             const sid = `n_sv278_${ei}_${si}`;
-            const code = (sv.procedure && (sv.procedure.procedure_code || sv.procedure.code)) || sv.procedure_code || 'SV1';
+            const code = (sv.procedure && sv.procedure.code) || 'SV1';
             nodes.push({ id: sid, col: 4, label: `CPT ${code}`, sub: `$${parseFloat(sv.charge_amount || 0).toFixed(0)}`, color: PALETTE.teal, segId: 'SV1' });
             edges.push({ from: eid, to: sid, color: PALETTE.teal });
           });
@@ -2859,7 +3054,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
 
       const tok = getActiveTokens();
-      const { nodes, edges } = graph || buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
+      const { nodes, edges } = graph || CURRENT_GRAPH || buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
       const subEl = document.getElementById('nodeMapSubtitle');
       if (subEl) {
         subEl.textContent = `[${CURRENT_DATASET.meta.tx_type}] ${CURRENT_DATASET.meta.filename} - ${nodes.length} structural nodes, ${edges.length} directed edges`;
@@ -2917,6 +3112,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       inner += `</g>`;
       svg.innerHTML = inner;
+      NODE_MAP_GROUP_EL = document.getElementById('nodeMapGraphGroup');
     }
 
     function onNodeMapSelect(segId, label) {
@@ -2942,7 +3138,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!NODE_MAP_STATE.dragging) return;
         NODE_MAP_STATE.tx = e.clientX - NODE_MAP_STATE.startX;
         NODE_MAP_STATE.ty = e.clientY - NODE_MAP_STATE.startY;
-        applyNodeMapTransform();
+        scheduleNodeMapTransform();
       });
       window.addEventListener('mouseup', () => { NODE_MAP_STATE.dragging = false; });
       vp.addEventListener('wheel', e => {
@@ -3050,12 +3246,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       dragging: false,
       lastX: 0,
       lastY: 0,
-      forceSoftware: false,
+      viewportW: 0,
+      viewportH: 0,
       projectedAtoms: []
     };
 
     function buildX12LatticeModel(graph = null) {
-      const { nodes, edges } = graph || buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
+      const { nodes, edges } = graph || CURRENT_GRAPH || buildGraphNodesAndEdges(CURRENT_DATA, CURRENT_DATASET.meta);
       const atoms = [];
       const idToIdx = {};
       const colBuckets = {};
@@ -3144,12 +3341,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       request3dRender();
     }
 
-    function toggle3dRendererMode() {
-      MOL_STATE.forceSoftware = !MOL_STATE.forceSoftware;
-      document.getElementById('btnToggle3dRenderer').textContent = MOL_STATE.forceSoftware ? 'Engine: Software' : 'Engine: Auto';
-      request3dRender();
-    }
-
     function projectModelGeometry(model, w, h) {
       const atoms = model.atoms || [];
       if (atoms.length === 0) return { projAtoms: [], bonds: [] };
@@ -3184,24 +3375,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { projAtoms, bonds: model.bonds || [] };
     }
 
-    function request3dRender() {
+    function request3dRender(reuseViewport = false) {
       const svg = document.getElementById('molecular3dSurface');
       if (!svg) return;
-      const rect = svg.parentElement.getBoundingClientRect();
-      const w = Math.max(Math.round(rect.width), 320);
-      const h = Math.max(Math.round(rect.height), 260);
-      svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      let w = MOL_STATE.viewportW;
+      let h = MOL_STATE.viewportH;
+      if (!reuseViewport || !w || !h) {
+        const rect = svg.parentElement.getBoundingClientRect();
+        w = Math.max(Math.round(rect.width), 320);
+        h = Math.max(Math.round(rect.height), 260);
+        MOL_STATE.viewportW = w;
+        MOL_STATE.viewportH = h;
+        svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      }
 
       const model = MOL_MODELS[MOL_STATE.modelKey] || MOL_MODELS.lisinopril;
       const { projAtoms, bonds } = projectModelGeometry(model, w, h);
       MOL_STATE.projectedAtoms = projAtoms;
-
-      const badge = document.getElementById('mol3dEngineBadge');
-      if (badge) {
-        badge.textContent = MOL_STATE.forceSoftware
-          ? 'Renderer: Software Projection Fallback'
-          : 'Renderer: 3D Vector Perspective (Software Projection Fallback)';
-      }
 
       const items = [];
       bonds.forEach(b => {
@@ -3223,9 +3413,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const hlY = pa.sy - pa.sr * 0.28;
           const hlR = Math.max(1.5, pa.sr * 0.28);
           parts.push(`<circle cx="${pa.sx.toFixed(1)}" cy="${pa.sy.toFixed(1)}" r="${pa.sr.toFixed(1)}" fill="${pa.atom.color}"/>`);
-          if (!MOL_STATE.forceSoftware) {
-            parts.push(`<circle cx="${hlX.toFixed(1)}" cy="${hlY.toFixed(1)}" r="${hlR.toFixed(1)}" fill="rgba(255,255,255,0.34)"/>`);
-          }
+          parts.push(`<circle cx="${hlX.toFixed(1)}" cy="${hlY.toFixed(1)}" r="${hlR.toFixed(1)}" fill="rgba(255,255,255,0.34)"/>`);
         }
       });
 
@@ -3238,7 +3426,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       mol3dRafPending = true;
       requestAnimationFrame(() => {
         mol3dRafPending = false;
-        request3dRender();
+        request3dRender(true);
       });
     }
 
@@ -3259,9 +3447,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         MOL_STATE.pitch = Math.max(-1.45, Math.min(1.45, MOL_STATE.pitch + dy * 0.011));
         schedule3dRender();
       });
+      surfaceEl.addEventListener('mouseenter', () => { HOVER_RECT_3D = surfaceEl.getBoundingClientRect(); });
       surfaceEl.addEventListener('mousemove', e => {
         if (MOL_STATE.dragging) return;
-        const rect = surfaceEl.getBoundingClientRect();
+        const rect = HOVER_RECT_3D || (HOVER_RECT_3D = surfaceEl.getBoundingClientRect());
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
         let hit = null;
@@ -3277,7 +3466,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
       window.addEventListener('mouseup', () => { MOL_STATE.dragging = false; });
-      surfaceEl.addEventListener('mouseleave', hideTooltip);
+      surfaceEl.addEventListener('mouseleave', () => { HOVER_RECT_3D = null; hideTooltip(); });
       surfaceEl.addEventListener('wheel', e => {
         e.preventDefault();
         MOL_STATE.zoom = Math.max(0.55, Math.min(2.4, MOL_STATE.zoom * (e.deltaY < 0 ? 1.08 : 0.92)));
@@ -3289,7 +3478,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
        TOOLTIP HELPERS & 2D CHART HOVER
        ========================================================================== */
     function showTooltip(cx, cy, text) {
-      const tip = document.getElementById('vizTooltip');
+      const tip = TOOLTIP_EL || (TOOLTIP_EL = document.getElementById('vizTooltip'));
       if (!tip) return;
       tip.textContent = text;
       tip.style.whiteSpace = 'pre-line';
@@ -3299,15 +3488,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function hideTooltip() {
-      const tip = document.getElementById('vizTooltip');
+      const tip = TOOLTIP_EL || (TOOLTIP_EL = document.getElementById('vizTooltip'));
       if (tip) tip.style.display = 'none';
     }
 
     function initChartHover() {
       const c = document.getElementById('financialChartSurface');
       if (!c) return;
+      c.addEventListener('mouseenter', () => { HOVER_RECT_CHART = c.getBoundingClientRect(); });
       c.addEventListener('mousemove', e => {
-        const rect = c.getBoundingClientRect();
+        const rect = HOVER_RECT_CHART || (HOVER_RECT_CHART = c.getBoundingClientRect());
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
         const hit = CHART_HIT_BOXES.find(b => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h);
@@ -3317,7 +3507,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           hideTooltip();
         }
       });
-      c.addEventListener('mouseleave', hideTooltip);
+      c.addEventListener('mouseleave', () => { HOVER_RECT_CHART = null; hideTooltip(); });
     }
 
     /* ==========================================================================
@@ -3364,25 +3554,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const segId = parts[0].trim();
         const orderedMatch = parsedSegList[idx] && parsedSegList[idx].segment_id === segId ? parsedSegList[idx] : null;
         const parsedSeg = orderedMatch || parsedSegMap[lineNum] || null;
+        const rawText = line + delimSeg;
+        const loopName = (SEGMENT_KB[segId] && SEGMENT_KB[segId].loop) || 'Transaction Stream';
         ALL_SEGMENTS.push({
           idx,
           line_number: (parsedSeg && parsedSeg.line_number) || lineNum,
-          raw_text: line + delimSeg,
+          raw_text: rawText,
           segment_id: segId,
           elements: parts.slice(1),
           parsed_fields: parsedSeg ? (parsedSeg.fields || {}) : {},
-          loop: (SEGMENT_KB[segId] && SEGMENT_KB[segId].loop) || 'Transaction Stream'
+          loop: loopName,
+          search_text: `${segId} ${loopName} ${rawText}`.toLowerCase()
         });
       });
     }
 
     function getSegToneClass(id) {
-      if (['ISA', 'GS', 'ST', 'SE', 'GE', 'IEA', 'CLM', 'SV1', 'SV2', 'EB', 'EQ', 'UM'].includes(id)) return 'tone-teal';
-      if (['CLP', 'BPR', 'TRN', 'SVC', 'HCR'].includes(id)) return 'tone-emerald';
-      if (['NM1', 'N1', 'N3', 'N4', 'DMG', 'HI', 'BDS', 'BIN', 'CAT'].includes(id)) return 'tone-indigo';
-      if (['STC', 'PWK'].includes(id)) return 'tone-rose';
-      if (['CAS', 'PLB'].includes(id)) return 'tone-amber';
-      return '';
+      return SEG_TONE_CLASS[id] || '';
     }
 
     function renderSegmentList(segments) {
@@ -3466,9 +3654,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function findJsonEquivalent(seg) {
       const id = seg.segment_id;
-      const firstGroup = (CURRENT_DATA.functional_groups || [])[0] || {};
-      const firstTx = (firstGroup.transaction_sets || [])[0] || {};
-      const parsedTx = firstTx.parsed_transaction || {};
+      const { firstGroup, firstTx, parsedTx } = getPrimaryTransaction(CURRENT_DATA, CURRENT_DATASET.meta);
 
       if (id === 'ISA') return { path: 'interchange_header', subtree: CURRENT_DATA.interchange_header || {} };
       if (id === 'IEA') return { path: 'interchange_trailer', subtree: CURRENT_DATA.interchange_trailer || {} };
@@ -3492,7 +3678,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       if (id === 'NM1' || id === 'N1') {
         const q = seg.elements[0];
-        if (q === '85') return { path: 'parsed_transaction.billing_provider', subtree: nonEmptyObj(parsedTx.billing_provider) || nonEmptyObj(parsedTx.provider) || seg.parsed_fields };
+        if (q === '85') return { path: 'parsed_transaction.billing_provider', subtree: nonEmptyObj(parsedTx.billing_provider) || seg.parsed_fields };
         if (q === 'PR') return { path: 'parsed_transaction.payer', subtree: nonEmptyObj(parsedTx.payer) || nonEmptyObj(parsedTx.information_source) || nonEmptyObj(parsedTx.utilization_management_organization) || findN1SegmentEntity('PR') || seg.parsed_fields };
         if (q === 'PE') return { path: 'parsed_transaction.payee', subtree: nonEmptyObj(parsedTx.payee) || findN1SegmentEntity('PE') || seg.parsed_fields };
         if (q === 'IL') return { path: 'parsed_transaction.subscriber', subtree: nonEmptyObj(parsedTx.subscriber) || nonEmptyObj(parsedTx.subscribers) || seg.parsed_fields };
@@ -3502,10 +3688,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (q === '1P' || q === 'FA') return { path: 'parsed_transaction.requester', subtree: nonEmptyObj(parsedTx.requester) || nonEmptyObj(parsedTx.information_receiver) || seg.parsed_fields };
       }
       if (id === 'STC' || id === 'PWK') return { path: 'parsed_transaction.required_attachments', subtree: nonEmptyObj(parsedTx.required_attachments) || seg.parsed_fields };
-      if (id === 'CAT' || id === 'PID') return { path: 'parsed_transaction.attachment_metadata', subtree: nonEmptyObj(parsedTx.attachment_metadata) || nonEmptyObj(parsedTx.attachment_information) || seg.parsed_fields };
+      if (id === 'CAT' || id === 'PID') return { path: 'parsed_transaction.attachment_metadata', subtree: nonEmptyObj(parsedTx.attachment_metadata) || seg.parsed_fields };
       if (id === 'BDS' || id === 'BIN') return { path: 'parsed_transaction.attached_clinical_data', subtree: nonEmptyObj(parsedTx.attached_clinical_data) || seg.parsed_fields };
       if (id === 'EB') return { path: 'parsed_transaction.subscriber.eligibility_benefits', subtree: (parsedTx.subscriber && nonEmptyObj(parsedTx.subscriber.eligibility_benefits)) || nonEmptyObj(parsedTx.eligibility_benefits) || seg.parsed_fields };
-      if (id === 'EQ') return { path: 'parsed_transaction.inquiries', subtree: nonEmptyObj(parsedTx.inquiries) || (parsedTx.subscriber && nonEmptyObj(parsedTx.subscriber.inquiries)) || seg.parsed_fields };
+      if (id === 'EQ') return { path: 'parsed_transaction.inquiries', subtree: nonEmptyObj(parsedTx.inquiries) || seg.parsed_fields };
       if (id === 'UM' || id === 'HCR') return { path: 'parsed_transaction.events', subtree: nonEmptyObj(parsedTx.events) || seg.parsed_fields };
       if (id === 'PLB') return { path: 'parsed_transaction.provider_adjustments', subtree: nonEmptyObj(parsedTx.provider_adjustments) || seg.parsed_fields };
 
@@ -3514,15 +3700,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function filterSegments(skipSelect = false) {
       const q = (document.getElementById('segFilterInput').value || '').toLowerCase().trim();
-      const filtered = ALL_SEGMENTS.filter(s =>
-        !q ||
-        s.segment_id.toLowerCase().includes(q) ||
-        s.raw_text.toLowerCase().includes(q) ||
-        s.loop.toLowerCase().includes(q)
-      );
-      renderSegmentList(filtered);
-      if (!skipSelect && filtered.length > 0 && !filtered.some(s => s.idx === SELECTED_SEG_INDEX)) {
-        selectSegment(filtered[0].idx);
+      if (!skipSelect && q === LAST_SEG_FILTER_QUERY) return;
+      LAST_SEG_FILTER_QUERY = q;
+
+      let visibleCount = 0;
+      let firstVisibleIdx = -1;
+      let selectedVisible = false;
+
+      ALL_SEGMENTS.forEach(s => {
+        const match = !q || s.search_text.includes(q);
+        const row = document.getElementById(`seg-row-${s.idx}`);
+        if (row) row.classList.toggle('hidden', !match);
+        if (match) {
+          visibleCount++;
+          if (firstVisibleIdx === -1) firstVisibleIdx = s.idx;
+          if (s.idx === SELECTED_SEG_INDEX) selectedVisible = true;
+        }
+      });
+
+      document.getElementById('segCountBadge').textContent = `${visibleCount} segs`;
+      if (!skipSelect && firstVisibleIdx !== -1 && !selectedVisible) {
+        selectSegment(firstVisibleIdx);
       }
     }
 
@@ -3584,9 +3782,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function renderEnvelopes(data, meta) {
       const grid = document.getElementById('envelopeGrid');
       const isa = (data.interchange_header && data.interchange_header.fields) || {};
-      const firstGroup = (data.functional_groups || [])[0] || {};
+      const { firstGroup, firstTx } = getPrimaryTransaction(data, meta);
       const gs = (firstGroup.functional_group_header && firstGroup.functional_group_header.fields) || {};
-      const firstTx = (firstGroup.transaction_sets || [])[0] || {};
       const delims = data.delimiters || {};
 
       const envSub = document.getElementById('envelopeSubtitle');
@@ -3620,10 +3817,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         entSub.textContent = `Resolved healthcare entities in [${meta.tx_type}] ${meta.filename}`;
       }
 
-      const fg = (data.functional_groups || [])[0] || {};
-      const ts = (fg.transaction_sets || [])[0] || {};
-      const tx = ts.parsed_transaction || {};
-      const partners = resolveTradingPartners(tx);
+      const { parsedTx: tx } = getPrimaryTransaction(data, meta);
+      const partners = CURRENT_PARTNERS || resolveTradingPartners(tx);
 
       const candidates = [
         { role: 'Billing / Service Provider', obj: partners.provider, tone: 'tone-teal' },
@@ -3659,10 +3854,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function renderTxSpecific(data, meta) {
       const panel = document.getElementById('txSpecificPanel');
-      const fg = (data.functional_groups || [])[0] || {};
-      const ts = (fg.transaction_sets || [])[0] || {};
-      const tx = ts.parsed_transaction || {};
-      const txType = ts.transaction_type || (meta && meta.tx_type) || 'X12';
+      const { parsedTx: tx, txType } = getPrimaryTransaction(data, meta);
       const fileTag = meta ? meta.filename : '';
 
       if (txType === '837') {
@@ -3683,9 +3875,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                   ${(c.service_lines || []).map((sl, sIdx) => `
                     <tr>
                       <td class="mono">${escapeHtml(sl.line_number || (sIdx + 1))}</td>
-                      <td class="mono tone-teal" style="font-weight:600">${escapeHtml((sl.procedure && (sl.procedure.raw || sl.procedure.procedure_code || sl.procedure.code)) || sl.revenue_code || 'N/A')}</td>
+                      <td class="mono tone-teal" style="font-weight:600">${escapeHtml((sl.procedure && (sl.procedure.raw || sl.procedure.code)) || sl.revenue_code || 'N/A')}</td>
                       <td class="mono">${escapeHtml(sl.place_of_service || c.facility_code || '11')}</td>
-                      <td class="mono">${escapeHtml(sl.unit_count || sl.service_unit_count || 1)}</td>
+                      <td class="mono">${escapeHtml(sl.unit_count || 1)}</td>
                       <td class="mono">$${(parseFloat(sl.charge_amount) || 0).toFixed(2)}</td>
                     </tr>
                   `).join('') || `<tr><td colspan="5" class="tone-muted">Claim header total: $${(parseFloat(c.total_claim_charge_amount) || 0).toFixed(2)}</td></tr>`}
@@ -3700,9 +3892,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const svcRows = (c.service_lines || []).map((sv, idx) => `
             <tr>
               <td class="mono">SVC #${idx + 1}</td>
-              <td class="mono tone-teal" style="font-weight:600">${escapeHtml((sv.procedure && (sv.procedure.raw || sv.procedure.procedure_code || sv.procedure.code)) || sv.procedure_code || 'SVC')}</td>
-              <td class="mono">$${(parseFloat(sv.line_charge_amount ?? sv.charge_amount ?? sv.line_item_charge_amount) || 0).toFixed(2)}</td>
-              <td class="mono tone-emerald">$${(parseFloat(sv.line_payment_amount ?? sv.payment_amount ?? sv.line_item_provider_payment_amount) || 0).toFixed(2)}</td>
+              <td class="mono tone-teal" style="font-weight:600">${escapeHtml((sv.procedure && (sv.procedure.raw || sv.procedure.code)) || 'SVC')}</td>
+              <td class="mono">$${(parseFloat(sv.line_charge_amount ?? 0) || 0).toFixed(2)}</td>
+              <td class="mono tone-emerald">$${(parseFloat(sv.line_payment_amount ?? 0) || 0).toFixed(2)}</td>
             </tr>
           `).join('');
           return `
@@ -3790,7 +3982,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                       <td>${escapeHtml(b.eligibility_description || 'Coverage Term')}</td>
                       <td class="mono">${escapeHtml(b.service_type_code || '30')}</td>
                       <td>${escapeHtml(b.plan_coverage_description || b.insurance_type_code || 'In-Network')}</td>
-                      <td class="mono">${b.monetary_amount !== null && b.monetary_amount !== undefined ? '$' + Number(b.monetary_amount).toFixed(2) : (b.percent !== null && b.percent !== undefined && b.percent !== '' ? (Number(b.percent) <= 1 ? (Number(b.percent) * 100).toFixed(0) : Number(b.percent).toFixed(0)) + '%' : 'Active Coverage')}</td>
+                      <td class="mono">${formatBenefitTerm(b)}</td>
                     </tr>
                   `).join('') || `<tr><td colspan="5" class="tone-muted">No EB segments in stream</td></tr>`}
                 </tbody>
@@ -3802,16 +3994,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const eqSegs = ALL_SEGMENTS.filter(s => s.segment_id === 'EQ');
         const trnSeg = ALL_SEGMENTS.find(s => s.segment_id === 'TRN');
         const dtpSeg = ALL_SEGMENTS.find(s => s.segment_id === 'DTP');
-        const stcLabels = {
-          '30': 'Health Benefit Plan Coverage',
-          '98': 'Professional (Physician) Office Visit',
-          '35': 'Dental Care',
-          '47': 'Hospital Inpatient / Outpatient',
-          '88': 'Pharmacy Coverage',
-          'AL': 'Vision (Optometry)',
-          'MH': 'Mental Health',
-          'UC': 'Urgent Care'
-        };
         panel.innerHTML = `
           <section class="bento-pane">
             <div class="pane-header">
@@ -3831,7 +4013,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                       <tr>
                         <td class="mono">#${eq.line_number}</td>
                         <td class="mono tone-teal" style="font-weight:600">EQ*${escapeHtml(code)}</td>
-                        <td>${escapeHtml(stcLabels[code] || `Service Type ${code} Eligibility Verification`)}</td>
+                        <td>${escapeHtml(STC_270_LABELS[code] || `Service Type ${code} Eligibility Verification`)}</td>
                         <td class="mono">${escapeHtml(eq.elements[1] || 'IND / Plan Level')}</td>
                       </tr>
                     `;
@@ -3890,7 +4072,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <td style="font-weight:600">Vital Signs Panel</td>
                     <td class="mono">LOINC 8716-3</td>
                     <td class="mono tone-emerald">${(clin.vital_signs || []).length}</td>
-                    <td class="mono">${escapeHtml((clin.vital_signs || []).map(v => `${v.measurement_name || v.vital_sign || v.measurement || v.loinc_code || v.code || 'Vital'}: ${v.value} ${v.unit || ''}`.trim()).join(' | ') || 'None')}</td>
+                    <td class="mono">${escapeHtml((clin.vital_signs || []).map(v => `${v.measurement_name || v.loinc_code || 'Vital'}: ${v.value} ${v.unit || ''}`.trim()).join(' | ') || 'None')}</td>
                   </tr>
                 </tbody>
               </table>
@@ -3904,7 +4086,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="pane-header">
               <div class="pane-title-group">
                 <h2 class="pane-title">Prior Authorization Services Review - 278 (${escapeHtml(fileTag)})</h2>
-                <p class="pane-subtitle">Diagnoses: ${(ev.diagnoses || []).map(d => escapeHtml((d && d.code) || d)).join(', ') || 'See HI'} | Requested Services: ${(ev.services || []).map(s => escapeHtml((s.procedure && (s.procedure.procedure_code || s.procedure.code || s.procedure.raw)) || 'SV1')).join(', ') || 'Certified'}</p>
+                <p class="pane-subtitle">Diagnoses: ${(ev.diagnoses || []).map(d => escapeHtml((d && d.code) || d)).join(', ') || 'See HI'} | Requested Services: ${(ev.services || []).map(s => escapeHtml((s.procedure && (s.procedure.code || s.procedure.raw)) || 'SV1')).join(', ') || 'Certified'}</p>
               </div>
               <span class="status-tag status-pass">${(ev.review_results || []).length} Review Decision</span>
             </div>
@@ -3966,14 +4148,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function renderClinicalSection(data, meta) {
-      const fg = (data.functional_groups || [])[0] || {};
-      const ts = (fg.transaction_sets || [])[0] || {};
-      const tx = ts.parsed_transaction || {};
-      const txType = ts.transaction_type || (meta && meta.tx_type) || 'X12';
+      const { parsedTx: tx, txType } = getPrimaryTransaction(data, meta);
       const clin = tx.attached_clinical_data;
       const grid = document.getElementById('clinicalSectionsGrid');
 
-      // Case 1: Active stream contains an embedded HL7 C-CDA R2.1 XML document (e.g., 275 stream or custom 275 upload)
+      // Case 1: Active stream carries an embedded HL7 C-CDA R2.1 XML document (275)
       if (clin && clin.error) {
         document.getElementById('clinicalDocTitle').textContent = `C-CDA Payload Extraction Error - [${txType}] ${meta ? meta.filename : ''}`;
         document.getElementById('clinicalDocMeta').textContent = `Active Source: ${meta ? meta.source_path : '275 BDS'} (SHA-256 ${meta ? meta.sha256 : ''})`;
@@ -4006,7 +4185,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="flat-cell">
             <span class="detail-kv-label tone-rose">Allergies &amp; Adverse Reactions (LOINC 48765-2)</span>
             ${algs.map(a => {
-              const algCode = a.code || a.rxnorm_code;
+              const algCode = a.code;
               return `<div class="mono" style="font-size:0.77rem"><strong>${escapeHtml(a.substance)}</strong>${algCode ? ` [RxNorm ${escapeHtml(algCode)}]` : ''} -> <span class="tone-rose">${escapeHtml(a.reaction || 'Adverse reaction')}${a.severity ? ` (${escapeHtml(a.severity)})` : ''}</span></div>`;
             }).join('') || '<span class="tone-muted">No allergies recorded in C-CDA section</span>'}
           </div>
@@ -4021,7 +4200,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="flat-cell">
             <span class="detail-kv-label tone-emerald">Vital Signs Panel (LOINC 8716-3)</span>
             <div style="display:flex;flex-wrap:wrap;gap:10px" class="mono">
-              ${vitals.map(v => `<span style="font-size:0.75rem">${escapeHtml(v.measurement_name || v.vital_sign || v.measurement || v.loinc_code || v.code || 'Vital')}: <strong>${escapeHtml(v.value)} ${escapeHtml(v.unit || '')}</strong></span>`).join('') || '<span class="tone-muted">No vital signs recorded in C-CDA section</span>'}
+              ${vitals.map(v => `<span style="font-size:0.75rem">${escapeHtml(v.measurement_name || v.loinc_code || 'Vital')}: <strong>${escapeHtml(v.value)} ${escapeHtml(v.unit || '')}</strong></span>`).join('') || '<span class="tone-muted">No vital signs recorded in C-CDA section</span>'}
             </div>
           </div>
           <div class="flat-cell" style="grid-column: 1 / -1">
@@ -4032,8 +4211,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      // Case 2: Non-275 X12 stream - show ONLY clinical, diagnostic, procedure & attachment metadata present in THIS active stream!
-      const partners = resolveTradingPartners(tx);
+      // Case 2: Non-275 stream — summarize only clinical/diagnostic codes carried in this transaction
+      const partners = CURRENT_PARTNERS || resolveTradingPartners(tx);
       const ptObj = partners.patient || {};
       const dmgSeg = ALL_SEGMENTS.find(s => s.segment_id === 'DMG');
       const dob = ptObj.date_of_birth || (dmgSeg && dmgSeg.elements[1]) || 'Not carried in stream';
@@ -4067,15 +4246,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const procItems = [];
       (tx.claims || []).forEach(c => {
         (c.service_lines || []).forEach(sl => {
-          const pCode = (sl.procedure && (sl.procedure.raw || sl.procedure.procedure_code || sl.procedure.code)) || sl.procedure_code || sl.revenue_code || 'Service Line';
-          const amt = parseFloat(sl.line_charge_amount ?? sl.charge_amount ?? sl.line_item_charge_amount ?? 0) || 0;
+          const pCode = (sl.procedure && (sl.procedure.raw || sl.procedure.code)) || sl.revenue_code || 'Service Line';
+          const amt = parseFloat(sl.line_charge_amount ?? sl.charge_amount ?? 0) || 0;
           const units = sl.unit_count ?? sl.units_paid ?? 1;
           procItems.push(`${pCode} ($${amt.toFixed(2)}, ${units} unit)`);
         });
       });
       (tx.events || []).forEach(ev => {
         (ev.services || []).forEach(sv => {
-          const pCode = (sv.procedure && (sv.procedure.raw || sv.procedure.procedure_code || sv.procedure.code)) || 'Auth Service';
+          const pCode = (sv.procedure && (sv.procedure.raw || sv.procedure.code)) || 'Auth Service';
           procItems.push(`${pCode} ($${(parseFloat(sv.charge_amount) || 0).toFixed(2)})`);
         });
         (ev.review_results || []).forEach(r => {
@@ -4174,7 +4353,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       { seg: 'UM / HCR', keys: ['UM', 'HCR'], path: 'parsed_transaction.events[].review_results[]', loop: 'Loop 2000E/F (278)', desc: 'Prior authorization certification category, decision code (A1), and review authorization number.' }
     ];
 
-    function renderMappingSpec(data, meta) {
+    function renderMappingSpec(meta) {
       const tbody = document.getElementById('specTableTbody');
       if (!tbody) return;
       const txType = (meta && meta.tx_type) || 'X12';
@@ -4234,7 +4413,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         `;
       }).join('');
 
-      filterSpecTable();
+      const specInput = document.getElementById('specFilterInput');
+      if (specInput && specInput.value) {
+        filterSpecTable();
+      }
     }
 
     /* ==========================================================================
@@ -4245,45 +4427,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         btn.classList.toggle('active', btn.id === `tabBtn-${tabId}`);
       });
 
-      const studioVis = document.getElementById('studioVisualsGroup');
-      const secExplorer = document.getElementById('tab-explorer');
-      const secOverview = document.getElementById('tab-overview');
-      const secClinical = document.getElementById('tab-clinical');
-      const secRaw = document.getElementById('tab-raw_edi');
-      const secJson = document.getElementById('tab-json');
-      const secSpec = document.getElementById('tab-mapping_guide');
-
-      [studioVis, secExplorer, secOverview, secClinical, secRaw, secJson, secSpec].forEach(el => {
-        if (el) el.classList.add('hidden');
+      const visibleIds = new Set(TAB_VISIBLE_SECTIONS[tabId] || []);
+      ALL_SECTION_IDS.forEach(secId => {
+        const el = document.getElementById(secId);
+        if (el) el.classList.toggle('hidden', !visibleIds.has(secId));
       });
 
       if (tabId === 'studio') {
-        studioVis.classList.remove('hidden');
-        secExplorer.classList.remove('hidden');
-        secOverview.classList.remove('hidden');
-        renderFinancialChart();
-        renderHeatmapMatrix();
-        renderRelationshipNodeMap(false);
-        request3dRender();
+        HOVER_RECT_3D = null;
+        HOVER_RECT_CHART = null;
+        MOL_STATE.viewportW = 0;
+        MOL_STATE.viewportH = 0;
         if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => {
-            renderFinancialChart();
-            renderRelationshipNodeMap(false);
-            request3dRender();
+          if (STUDIO_RAF_ID) cancelAnimationFrame(STUDIO_RAF_ID);
+          STUDIO_RAF_ID = requestAnimationFrame(() => {
+            STUDIO_RAF_ID = 0;
+            renderStudioVisuals({ includeHeatmap: false });
           });
+        } else {
+          renderStudioVisuals({ includeHeatmap: false });
         }
-      } else if (tabId === 'explorer') {
-        secExplorer.classList.remove('hidden');
-      } else if (tabId === 'overview') {
-        secOverview.classList.remove('hidden');
-      } else if (tabId === 'clinical') {
-        secClinical.classList.remove('hidden');
-      } else if (tabId === 'raw_edi') {
-        secRaw.classList.remove('hidden');
-      } else if (tabId === 'json') {
-        secJson.classList.remove('hidden');
-      } else if (tabId === 'mapping_guide') {
-        secSpec.classList.remove('hidden');
       }
     }
 
@@ -4429,14 +4592,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 allergies.push({
                   substance: ce.getAttribute('displayName') || 'Allergen',
                   code: algCode,
-                  rxnorm_code: algCode,
                   reaction: secText.slice(0, 80) || 'Documented Reaction',
                   severity: /severe/i.test(secText) ? 'Severe' : 'Moderate'
                 });
               }
             });
             if (allergies.length === 0 && secText) {
-              allergies.push({ substance: secText.slice(0, 60), rxnorm_code: '', reaction: 'Reported', severity: 'Active' });
+              allergies.push({ substance: secText.slice(0, 60), code: '', reaction: 'Reported', severity: 'Active' });
             }
           } else if (loinc === '10160-0' || /medication/i.test(secTitle)) {
             byLocal(sec, 'manufacturedMaterial').forEach(mm => {
@@ -4474,8 +4636,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 vitals.push({
                   measurement_name: vName,
                   loinc_code: vCode,
-                  vital_sign: vName,
-                  code: vCode,
                   value: v.getAttribute('value') || '',
                   unit: v.getAttribute('unit') || ''
                 });
@@ -4545,14 +4705,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         eligibility_benefits: [],
         events: []
       };
-      const stratumCounts = {
-        'Envelope': 0,
-        'Header': 0,
-        'Loop 1000/2000': 0,
-        'Loop 2010 Entities': 0,
-        'Loop 2300/2100 Core': 0,
-        'Loop 2400/Clinical': 0
-      };
+      const stratumCounts = {};
+      LOOP_STRATA.forEach(st => { stratumCounts[st] = 0; });
 
       let lastEntityObj = null;
       let current835ServiceLine = null;
@@ -4561,12 +4715,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const p = s.split(elemSep);
         const id = (p[0] || '').trim();
         const ln = i + 1;
-        if (['ISA','GS','ST','SE','GE','IEA'].includes(id)) stratumCounts['Envelope']++;
-        else if (['BHT','BPR','TRN','BGN','DTM','CUR'].includes(id)) stratumCounts['Header']++;
-        else if (['HL','PRV','SBR','PAT'].includes(id)) stratumCounts['Loop 1000/2000']++;
-        else if (['NM1','N1','N3','N4','PER','DMG','REF'].includes(id)) stratumCounts['Loop 2010 Entities']++;
-        else if (['CLM','CLP','HI','DTP','EB','EQ','UM','HCR','STC','CAS'].includes(id)) stratumCounts['Loop 2300/2100 Core']++;
-        else stratumCounts['Loop 2400/Clinical']++;
+        stratumCounts[SEGMENT_STRATUM_MAP[id] || 'Loop 2400/Clinical']++;
 
         if (id === 'ISA') {
           isaCtrl = (p[13] || '000000001').trim();
@@ -4684,7 +4833,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const posCode = id === 'SV1' ? (p[5] || '11') : '21';
             const lineObj = {
               line_number: String((parsedTx.claims.length ? parsedTx.claims[parsedTx.claims.length - 1].service_lines.length : 0) + 1),
-              procedure: { raw: procField, qualifier: procParts[0] || 'HC', procedure_code: procParts[1] || procField },
+              procedure: { raw: procField, qualifier: procParts[0] || 'HC', code: procParts[1] || procField },
               charge_amount: chargeAmt,
               unit_count: unitCnt,
               place_of_service: posCode
@@ -4695,11 +4844,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               parsedTx.events[parsedTx.events.length - 1].services.push(lineObj);
             }
           } else if (id === 'CLP') {
-            const stMap = { '1': 'Processed as Primary', '2': 'Processed as Secondary', '4': 'Denied', '22': 'Reversal' };
             parsedTx.claims.push({
               patient_control_number: p[1] || 'CLP-1',
               claim_status_code: p[2] || '1',
-              claim_status_description: stMap[p[2]] || `Status ${p[2] || '1'}`,
+              claim_status_description: FALLBACK_CLP_STATUS[p[2]] || `Status ${p[2] || '1'}`,
               total_claim_charge_amount: parseFloat(p[3] || 0) || 0,
               claim_payment_amount: parseFloat(p[4] || 0) || 0,
               patient_responsibility_amount: parseFloat(p[5] || 0) || 0,
@@ -4710,7 +4858,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             current835ServiceLine = null;
           } else if (id === 'CAS' && parsedTx.claims.length > 0) {
             const grp = p[1] || 'CO';
-            const grpNames = { 'CO': 'Contractual Obligations', 'PR': 'Patient Responsibility', 'OA': 'Other Adjustments', 'PI': 'Payer Initiated Reductions' };
             const targetAdjs = current835ServiceLine
               ? current835ServiceLine.adjustments
               : parsedTx.claims[parsedTx.claims.length - 1].adjustments;
@@ -4718,7 +4865,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               if (!p[k]) break;
               targetAdjs.push({
                 group_code: grp,
-                group_description: grpNames[grp] || 'Adjustment',
+                group_description: FALLBACK_CAS_GROUP[grp] || 'Adjustment',
                 reason_code: p[k],
                 adjustment_amount: parseFloat(p[k + 1] || 0) || 0,
                 quantity: p[k + 2] || '1'
@@ -4729,12 +4876,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const chg = parseFloat(p[2] || 0) || 0;
             const pay = parseFloat(p[3] || 0) || 0;
             current835ServiceLine = {
-              procedure: { raw: p[1] || '', code: procParts[1] || p[1] || 'SVC', procedure_code: procParts[1] || p[1] || 'SVC' },
+              procedure: { raw: p[1] || '', code: procParts[1] || p[1] || 'SVC' },
               line_charge_amount: chg,
               line_payment_amount: pay,
-              charge_amount: chg,
-              payment_amount: pay,
-              unit_count: p[5] || '1',
+              units_paid: p[5] || '1',
               adjustments: []
             };
             parsedTx.claims[parsedTx.claims.length - 1].service_lines.push(current835ServiceLine);
@@ -4750,7 +4895,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 action_code: actionCode || 'A4',
                 action_description: actionCode === 'U' ? 'Rejected' : 'Pended for Clinical Documentation',
                 submitted_charges: chgAmt,
-                claim_charge_amount: chgAmt,
                 attachment_report_type_code: '',
                 attachment_report_type_description: 'Progress Notes / Medical Record',
                 attachment_transmission_code: 'EL',
@@ -4758,12 +4902,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               });
             }
           } else if (id === 'PWK') {
-            const pwkNames = { '09': 'Progress Notes', 'AS': 'Admission Summary', 'B2': 'Prescription', 'DG': 'Diagnostic Report', 'DS': 'Discharge Summary', 'OB': 'Operative Note', 'OZ': 'Support Data for Claim' };
             const rptCode = p[1] || '09';
             if (parsedTx.required_attachments.length > 0 && !parsedTx.required_attachments[parsedTx.required_attachments.length - 1].attachment_report_type_code) {
               const lastReq = parsedTx.required_attachments[parsedTx.required_attachments.length - 1];
               lastReq.attachment_report_type_code = rptCode;
-              lastReq.attachment_report_type_description = pwkNames[rptCode] || `Report ${rptCode}`;
+              lastReq.attachment_report_type_description = FALLBACK_PWK_NAMES[rptCode] || `Report ${rptCode}`;
               lastReq.attachment_transmission_code = p[2] || 'EL';
               lastReq.attachment_control_number = p[6] || '';
             } else {
@@ -4771,9 +4914,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 status_category_code: 'PWK',
                 action_code: 'EL',
                 action_description: 'Supplemental Attachment',
-                claim_charge_amount: 0,
+                submitted_charges: 0,
                 attachment_report_type_code: rptCode,
-                attachment_report_type_description: pwkNames[rptCode] || `Report ${rptCode}`,
+                attachment_report_type_description: FALLBACK_PWK_NAMES[rptCode] || `Report ${rptCode}`,
                 attachment_transmission_code: p[2] || 'EL',
                 attachment_control_number: p[6] || ''
               });
@@ -4781,10 +4924,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           } else if (id === 'EQ') {
             parsedTx.inquiries.push({ service_type_code: p[1] || '30', coverage_level_code: p[2] || '' });
           } else if (id === 'EB') {
-            const ebNames = { '1': 'Active Coverage', 'A': 'Co-Insurance', 'B': 'Co-Payment', 'C': 'Deductible', 'F': 'Limitations', 'G': 'Out of Pocket (Stop Loss)', '6': 'Inactive' };
             parsedTx.eligibility_benefits.push({
               eligibility_code: p[1] || '1',
-              eligibility_description: ebNames[p[1]] || `Benefit ${p[1] || '1'}`,
+              eligibility_description: FALLBACK_EB_NAMES[p[1]] || `Benefit ${p[1] || '1'}`,
               coverage_level_code: p[2] || '',
               service_type_code: p[3] || '30',
               insurance_type_code: p[4] || '',
@@ -4807,10 +4949,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (parsedTx.events.length === 0) {
               parsedTx.events.push({ request_category_code: 'SC', certification_type_code: 'I', review_results: [], diagnoses: [], services: [] });
             }
-            const actNames = { 'A1': 'Certified in Total', 'A2': 'Certified - Partial', 'A3': 'Not Certified', 'A4': 'Pended', 'CT': 'Contact Payer' };
             parsedTx.events[parsedTx.events.length - 1].review_results.push({
               action_code: p[1] || 'A1',
-              action_description: actNames[p[1]] || `Decision ${p[1] || 'A1'}`,
+              action_description: FALLBACK_HCR_ACTIONS[p[1]] || `Decision ${p[1] || 'A1'}`,
               review_identification_number: p[2] || ''
             });
           } else if (id === 'BDS' || id === 'BIN') {
@@ -4837,7 +4978,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         paid = parseFloat(parsedTx.financial_information.total_payment_amount) || paid;
       }
       parsedTx.required_attachments.forEach(r => {
-        pendedExposure += parseFloat(r.submitted_charges || r.claim_charge_amount) || 0;
+        pendedExposure += parseFloat(r.submitted_charges) || 0;
       });
 
       // Build HIPAA 5010 envelope validation audit rows
@@ -4896,15 +5037,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         summary: { total_segments_count: rawSegs.length, total_functional_groups_count: 1, total_transaction_sets_count: 1 }
       };
 
-      const txNames = {
-        '837': 'Health Care Claim (837)',
-        '835': 'Electronic Remittance Advice (835)',
-        '277': 'Health Care Claim Status Request (277)',
-        '275': 'Patient Information & C-CDA Attachment (275)',
-        '271': 'Eligibility & Benefit Response (271)',
-        '270': 'Eligibility & Benefit Inquiry (270)',
-        '278': 'Prior Authorization Review (278)'
-      };
       const cleanName = customFilename
         ? customFilename.replace(/^.*[\\/]/, '')
         : `uploaded_${txType}_stream.x12`;
@@ -4924,7 +5056,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           line_count: rawSegs.length,
           parse_ms: Number(elapsed.toFixed(2)),
           tx_type: txType,
-          tx_label: txNames[txType] || `Custom EDI X12 ${txType}`,
+          tx_label: FALLBACK_TX_NAMES[txType] || `Custom EDI X12 ${txType}`,
           isa_control_number: isaCtrl,
           gs_version: gsVer,
           stratum_counts: stratumCounts,
@@ -4986,18 +5118,34 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       // Deduplicate if SSE 'parse_update' and direct HTTP response arrive for the same upload
-      const existingIdx = BUNDLE.datasets.findIndex(d =>
-        (d.id && dsRecord.id && d.id === dsRecord.id) ||
-        (d.id && String(d.id).startsWith('sse_') && d.meta && dsRecord.meta && d.meta.sha256 === dsRecord.meta.sha256 && d.raw_x12 === dsRecord.raw_x12) ||
-        (d.id && String(d.id).startsWith('upload_') && d.meta && dsRecord.meta && d.meta.sha256 === dsRecord.meta.sha256 && d.raw_x12 === dsRecord.raw_x12)
-      );
+      const existingIdx = BUNDLE.datasets.findIndex(d => {
+        if (!d.id) return false;
+        if (d.id === dsRecord.id) return true;
+        const sid = String(d.id);
+        return (sid.startsWith('sse_') || sid.startsWith('upload_'))
+          && d.meta
+          && d.meta.sha256 === dsRecord.meta.sha256
+          && d.raw_x12 === dsRecord.raw_x12;
+      });
 
       if (existingIdx >= 0) {
+        const prev = BUNDLE.datasets[existingIdx];
+        if (existingIdx === ACTIVE_DATASET_IDX && prev.id === dsRecord.id && prev.raw_x12 === dsRecord.raw_x12) {
+          return;
+        }
         BUNDLE.datasets[existingIdx] = dsRecord;
         populateDatasetSelector();
         selectWorkspaceDataset(existingIdx, false, false);
       } else {
         BUNDLE.datasets.unshift(dsRecord);
+        // Bound live SSE/uploaded dataset history while preserving bundled workspace samples
+        let liveCount = 0;
+        BUNDLE.datasets = BUNDLE.datasets.filter(d => {
+          const isLive = d.id && !String(d.id).startsWith('ws_');
+          if (!isLive) return true;
+          liveCount++;
+          return liveCount <= MAX_LIVE_DATASETS;
+        });
         populateDatasetSelector();
         selectWorkspaceDataset(0, false, false);
       }
@@ -5121,14 +5269,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         window.addEventListener('load', () => setTimeout(initSSEConnection, 40), { once: true });
       }
 
+      const invalidateHoverRects = () => { HOVER_RECT_3D = null; HOVER_RECT_CHART = null; };
+      window.addEventListener('scroll', invalidateHoverRects, { passive: true });
+
       let resizeTimer = null;
       window.addEventListener('resize', () => {
+        invalidateHoverRects();
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
-          renderFinancialChart();
-          renderHeatmapMatrix();
-          renderRelationshipNodeMap(false);
-          request3dRender();
+          MOL_STATE.viewportW = 0;
+          MOL_STATE.viewportH = 0;
+          renderStudioVisuals();
         }, 80);
       });
     }
@@ -5138,6 +5289,61 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+_TEMPLATE_PARTS: Tuple[str, ...] = tuple(_TEMPLATE_PLACEHOLDER_RE.split(HTML_TEMPLATE))
+_TEMPLATE_TOKENS: Tuple[str, ...] = tuple(_TEMPLATE_PLACEHOLDER_RE.findall(HTML_TEMPLATE))
+
+
+def _resolve_dashboard_datasets(
+    parsed_data: Optional[Dict[str, Any]],
+    raw_x12: str,
+    source_path: str,
+    include_workspace_samples: bool,
+    precomputed_meta: Optional[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[str], int]:
+    ws_datasets, ws_jsons = _load_workspace_sample_datasets_with_json() if include_workspace_samples else ([], [])
+
+    if parsed_data is not None:
+        primary_meta = (
+            precomputed_meta
+            if precomputed_meta is not None
+            else compute_dataset_telemetry(parsed_data, raw_x12=raw_x12, source_path=source_path, parse_ms=0.38)
+        )
+        matched_idx = None
+        if raw_x12:
+            primary_sha = primary_meta["sha256_full"]
+            matched_idx = next(
+                (i for i, ds in enumerate(ws_datasets) if ds["meta"]["sha256_full"] == primary_sha),
+                None,
+            )
+        if matched_idx is not None:
+            return ws_datasets, ws_jsons, matched_idx
+
+        primary_record = {
+            "id": "primary_active",
+            "meta": primary_meta,
+            "parsed_data": parsed_data,
+            "raw_x12": raw_x12,
+        }
+        return [primary_record, *ws_datasets], [_dump_html_json(primary_record), *ws_jsons], 0
+
+    if ws_datasets:
+        return ws_datasets, ws_jsons, 0
+
+    empty_parsed: Dict[str, Any] = {
+        "delimiters": {},
+        "interchange_header": {},
+        "functional_groups": [],
+        "summary": {"total_segments_count": 0},
+    }
+    empty_record = {
+        "id": "empty",
+        "meta": compute_dataset_telemetry(empty_parsed, raw_x12="", source_path="workspace"),
+        "parsed_data": empty_parsed,
+        "raw_x12": "",
+    }
+    return [empty_record], [_dump_html_json(empty_record)], 0
 
 
 def generate_html_dashboard(
@@ -5151,59 +5357,21 @@ def generate_html_dashboard(
     """
     Generate a complete, self-contained HTML5 dashboard aligned with DESIGN.md.
     """
-    ws_datasets = _load_workspace_sample_datasets() if include_workspace_samples else []
-
-    if parsed_data is not None:
-        primary_meta = (
-            _precomputed_meta
-            if _precomputed_meta is not None
-            else compute_dataset_telemetry(parsed_data, raw_x12=raw_x12, source_path=source_path, parse_ms=0.38)
-        )
-        matched_idx = (
-            next((i for i, ds in enumerate(ws_datasets) if ds["meta"]["sha256_full"] == primary_meta["sha256_full"]), None)
-            if raw_x12
-            else None
-        )
-        if matched_idx is not None:
-            datasets = ws_datasets
-            active_index = matched_idx
-        else:
-            datasets = [
-                {
-                    "id": "primary_active",
-                    "meta": primary_meta,
-                    "parsed_data": parsed_data,
-                    "raw_x12": raw_x12,
-                },
-                *ws_datasets,
-            ]
-            active_index = 0
-    else:
-        datasets = ws_datasets
-        active_index = 0
-
-    if not datasets:
-        empty_parsed: Dict[str, Any] = {"delimiters": {}, "interchange_header": {}, "functional_groups": [], "summary": {"total_segments_count": 0}}
-        datasets = [{
-            "id": "empty",
-            "meta": compute_dataset_telemetry(empty_parsed, raw_x12="", source_path="workspace"),
-            "parsed_data": empty_parsed,
-            "raw_x12": "",
-        }]
+    datasets, dataset_jsons, active_index = _resolve_dashboard_datasets(
+        parsed_data, raw_x12, source_path, include_workspace_samples, _precomputed_meta
+    )
 
     active_ds = datasets[active_index]
     tx_badge = f"{active_ds['meta']['tx_type']} | {active_ds['meta']['gs_version']}"
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    bundle = {
+    # Splice cached per-dataset HTML-safe JSON fragments to avoid re-serializing unchanged workspace samples.
+    header_json = _dump_html_json({
         "system_theme": detect_host_system_theme(),
         "generated_at": generated_at,
         "active_index": active_index,
-        "datasets": datasets,
-    }
-
-    # Safely serialize JSON for embedding inside <script> (escapes </script>, <!--, and raw HTML tags)
-    bundle_json = json.dumps(bundle, ensure_ascii=True, default=str).translate(_HTML_JSON_TRANS)
+    })
+    bundle_json = f'{header_json[:-1]}, "datasets": [{", ".join(dataset_jsons)}]}}'
 
     replacements = {
         "__TITLE__": html_lib.escape(str(title), quote=True),
@@ -5211,12 +5379,12 @@ def generate_html_dashboard(
         "__GENERATED_AT__": html_lib.escape(str(generated_at), quote=True),
         "__BUNDLE_JSON__": bundle_json,
     }
-    html = re.sub(
-        r"__(?:TITLE|TX_BADGE|GENERATED_AT|BUNDLE_JSON)__",
-        lambda m: replacements[m.group(0)],
-        HTML_TEMPLATE,
-    )
-    return html
+    # Single-pass stitch over pre-split static chunks (replacement values are never re-scanned).
+    out_chunks = [_TEMPLATE_PARTS[0]]
+    for token, trailing in zip(_TEMPLATE_TOKENS, _TEMPLATE_PARTS[1:]):
+        out_chunks.append(replacements[token])
+        out_chunks.append(trailing)
+    return "".join(out_chunks)
 
 
 def save_html_dashboard(
@@ -5233,10 +5401,9 @@ def save_html_dashboard(
         title=title,
         source_path=source_path,
     )
-    abs_out = os.path.abspath(output_path)
-    os.makedirs(os.path.dirname(abs_out), exist_ok=True)
-    with open(abs_out, "w", encoding="utf-8") as f:
-        f.write(html_content)
+    abs_out = Path(output_path).resolve()
+    abs_out.parent.mkdir(parents=True, exist_ok=True)
+    abs_out.write_text(html_content, encoding="utf-8")
     return output_path
 
 
@@ -5253,9 +5420,6 @@ def generate_workspace_dashboard(output_path: str = "dashboard.html") -> str:
 
 
 if __name__ == "__main__":
-    out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
-        "dashboard.html",
-    )
+    out = sys.argv[1] if len(sys.argv) > 1 else str(_PROJECT_ROOT / "dashboard.html")
     written = generate_workspace_dashboard(out)
     print(f"Standalone empirical dashboard generated: {written}")

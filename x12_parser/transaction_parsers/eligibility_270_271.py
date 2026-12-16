@@ -61,9 +61,8 @@ class EligibilityParser:
             items_key: [],
         }
 
-        current_entity = ""
         current_subscriber: Dict[str, Any] = {items_key: []}
-        current_dependent: Optional[Dict[str, Any]] = None
+        active_member: Optional[Dict[str, Any]] = None
 
         for seg in segments:
             seg_id = seg.segment_id
@@ -77,28 +76,24 @@ class EligibilityParser:
                 entity_info: Dict[str, Any] = parse_nm1(fields)
                 if entity_code == "PR":
                     result["information_source"] = entity_info
-                    current_entity = "source"
+                    active_member = None
                 elif entity_code in ("1P", "FA", "85"):
                     result["information_receiver"] = entity_info
-                    current_entity = "receiver"
+                    active_member = None
                 elif entity_code == "IL":
                     current_subscriber.update(entity_info)
-                    current_entity = "subscriber"
+                    active_member = current_subscriber
                 elif entity_code == "03":
                     entity_info[items_key] = []
-                    current_dependent = entity_info
-                    result["dependents"].append(current_dependent)
-                    current_entity = "dependent"
+                    result["dependents"].append(entity_info)
+                    active_member = entity_info
 
-            elif seg_id == "DMG":
-                if current_entity == "subscriber":
-                    current_subscriber["demographics"] = parse_dmg(fields)
-                elif current_entity == "dependent" and current_dependent is not None:
-                    current_dependent["demographics"] = parse_dmg(fields)
+            elif seg_id == "DMG" and active_member is not None:
+                active_member["demographics"] = parse_dmg(fields)
 
             elif seg_id == item_seg_id:
                 item = parse_item(fields)
-                target = current_dependent if current_entity == "dependent" and current_dependent is not None else current_subscriber
+                target = active_member if active_member is not None else current_subscriber
                 target[items_key].append(item)
                 result[items_key].append(item)
 

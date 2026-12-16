@@ -1,6 +1,6 @@
 """Shared stateless element-group extractors for X12 transaction parsers."""
 
-from typing import Any, Dict
+from typing import Any, Dict, Iterator
 
 
 def parse_bht(fields: Dict[str, Any]) -> Dict[str, str]:
@@ -50,3 +50,10 @@ def parse_dmg(fields: Dict[str, Any]) -> Dict[str, str]:
         "date_of_birth": fields.get("date_of_birth", ""),
         "gender": fields.get("gender_code", ""),
     }
+
+
+def iter_hi_diagnoses(fields: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+    """Yield parsed HI composite diagnosis dicts that carry a diagnosis code."""
+    for elem_val in fields.values():
+        if isinstance(elem_val, dict) and elem_val.get("code"):
+            yield elem_val

@@ -30,10 +30,10 @@ This document defines the visual, structural, and technical specifications for s
 
 The dashboard supports a light mode, a high-contrast dark mode, and an automatic system mode that tracks operating system appearance preferences.
 
-* **Segmented Theme Selector:** The theme switcher in the top navigation bar is a compact segmented control consisting of three text-labeled buttons placed side by side:
-  * **Light Mode (`#theme-btn-light`):** Text label `Light` (`title="Light Theme"`, `aria-label="Light Theme"`, `data-theme-mode="light"`).
-  * **Dark Mode (`#theme-btn-dark`):** Text label `Dark` (`title="Dark Theme"`, `aria-label="Dark Theme"`, `data-theme-mode="dark"`).
-  * **System Mode (`#theme-btn-system`):** Text label `System` (`title="System Theme"`, `aria-label="System Theme"`, `data-theme-mode="system"`).
+* **Segmented Theme Selector:** The theme switcher in the top navigation bar is a compact icon-only segmented control consisting of three inline SVG buttons placed side by side with zero visible text:
+  * **Light Mode (`#theme-btn-light`):** Sun SVG icon (`title="Light Theme"`, `aria-label="Light Theme"`, `data-theme-mode="light"`).
+  * **Dark Mode (`#theme-btn-dark`):** Moon SVG icon (`title="Dark Theme"`, `aria-label="Dark Theme"`, `data-theme-mode="dark"`).
+  * **System Mode (`#theme-btn-system`):** Monitor SVG icon (`title="System Theme"`, `aria-label="System Theme"`, `data-theme-mode="system"`).
   * Each button marks the active mode via the `active` class and `aria-pressed="true"`, persisting the selected mode (`light`, `dark`, or `system`) in `localStorage`.
 * **System Theme Detection:**
   * **Browser Layer:** When `system` mode is selected, the active theme is resolved via `window.matchMedia('(prefers-color-scheme: dark)')` with a real-time `'change'` event listener.

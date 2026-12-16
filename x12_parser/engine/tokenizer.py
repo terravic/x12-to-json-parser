@@ -116,32 +116,14 @@ class X12Tokenizer:
 
             seg_start = i
             # BDS format: BDS*filter*length*payload~ ; BIN format: BIN*length*payload~
-            prefix_check = raw[i:i + 4]
-            if prefix_check in (bds_prefix, bin_prefix):
-                seg_id = raw[i:i + 3]
-                elements: List[str] = []
-                curr_pos = i + 4
-
-                if seg_id == "BDS":
-                    filter_end = raw.find(elem_sep, curr_pos)
-                    if filter_end == -1:
-                        val, i = self._read_until_terminator(raw, curr_pos, seg_term)
-                        elements.append(val)
-                    else:
-                        elements.append(raw[curr_pos:filter_end])
-                        tail_elems, i = self._consume_length_and_payload(raw, filter_end + 1, seg_term, elem_sep)
-                        elements.extend(tail_elems)
-                else:
-                    elements, i = self._consume_length_and_payload(raw, curr_pos, seg_term, elem_sep)
-
-                raw_seg_text = raw[seg_start:i]
+            if raw[i:i + 4] in (bds_prefix, bin_prefix):
+                seg_id, elements, i = self._consume_binary_segment(raw, i, seg_term, elem_sep)
                 segments.append(RawSegment(
                     segment_id=seg_id,
                     elements=elements,
                     line_number=seg_line,
-                    raw_text=raw_seg_text.strip(),
                 ))
-                seg_line += raw_seg_text.count("\n")
+                seg_line += raw.count("\n", seg_start, i)
                 continue
 
             seg_text, i = self._read_until_terminator(raw, i, seg_term)
@@ -157,10 +139,31 @@ class X12Tokenizer:
                 segment_id=parts[0].strip(),
                 elements=parts[1:],
                 line_number=seg_line,
-                raw_text=seg_text_clean,
             ))
 
         return segments
+
+    def _consume_binary_segment(
+        self,
+        raw: str,
+        start: int,
+        seg_term: str,
+        elem_sep: str,
+    ) -> Tuple[str, List[str], int]:
+        """Parse a BDS or BIN segment whose payload may contain delimiters."""
+        seg_id = raw[start:start + 3]
+        curr_pos = start + 4
+        if seg_id == "BIN":
+            elements, next_i = self._consume_length_and_payload(raw, curr_pos, seg_term, elem_sep)
+            return seg_id, elements, next_i
+
+        filter_end = raw.find(elem_sep, curr_pos)
+        if filter_end == -1:
+            val, next_i = self._read_until_terminator(raw, curr_pos, seg_term)
+            return seg_id, [val], next_i
+
+        tail_elems, next_i = self._consume_length_and_payload(raw, filter_end + 1, seg_term, elem_sep)
+        return seg_id, [raw[curr_pos:filter_end], *tail_elems], next_i
 
     @staticmethod
     def _read_until_terminator(raw: str, start: int, seg_term: str) -> Tuple[str, int]:
@@ -176,30 +179,18 @@ class X12Tokenizer:
         n = len(raw)
         if byte_len <= 0 or start >= n:
             return None
-        # Fast path for pure-ASCII payloads
-        if start + byte_len <= n:
-            candidate = raw[start:start + byte_len]
-            if candidate.isascii():
-                return candidate, start + byte_len
-        acc_bytes = 0
-        pos = start
-        while pos < n and acc_bytes < byte_len:
-            cp = ord(raw[pos])
-            if cp < 0x80:
-                ch_bytes = 1
-            elif cp < 0x800:
-                ch_bytes = 2
-            elif cp < 0x10000:
-                ch_bytes = 3
-            else:
-                ch_bytes = 4
-            if acc_bytes + ch_bytes > byte_len:
-                break
-            acc_bytes += ch_bytes
-            pos += 1
-        if acc_bytes == byte_len:
-            return raw[start:pos], pos
-        return None
+        # Every UTF-8 codepoint is >= 1 byte, so `byte_len` chars always cover >= `byte_len` bytes.
+        window = raw[start:start + byte_len]
+        if len(window) == byte_len and window.isascii():
+            return window, start + byte_len
+        try:
+            encoded = window.encode("utf-8")
+            if len(encoded) < byte_len:
+                return None
+            payload = encoded[:byte_len].decode("utf-8")
+        except UnicodeError:
+            return None
+        return payload, start + len(payload)
 
     def _consume_length_and_payload(
         self,

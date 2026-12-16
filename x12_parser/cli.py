@@ -43,6 +43,40 @@ def parse_x12_or_exit(raw_x12: str) -> Dict[str, Any]:
         sys.exit(1)
 
 
+def _print_transaction_summary(tx_type: Optional[str], parsed_tx: Dict[str, Any]) -> None:
+    if tx_type == "837":
+        claims = parsed_tx.get("claims", [])
+        print(f"     Claims Count: {len(claims)}")
+        for claim in claims:
+            print(f"     Claim ID: {claim.get('claim_id')}, Charge: ${claim.get('total_claim_charge_amount')}")
+    elif tx_type == "835":
+        claims = parsed_tx.get("claims", [])
+        financial = parsed_tx.get("financial_information", {})
+        print(f"     Payment Amount: ${financial.get('total_payment_amount')}, Method: {financial.get('payment_method')}")
+        print(f"     Remittance Claims: {len(claims)}")
+    elif tx_type == "277":
+        req_att = parsed_tx.get("required_attachments", [])
+        print(f"     Required Attachments Flagged: {len(req_att)}")
+        for att in req_att:
+            print(
+                f"     - Type: {att.get('attachment_report_type_description')} "
+                f"(Code: {att.get('attachment_report_type_code')}), "
+                f"Transmission: {att.get('attachment_transmission_code')}"
+            )
+    elif tx_type == "275":
+        clinical = parsed_tx.get("attached_clinical_data", {})
+        meta = clinical.get("document_metadata", {})
+        patient = clinical.get("patient_demographics", {})
+        print(f"     Clinical C-CDA Title: {meta.get('title')}")
+        print(f"     Patient: {patient.get('name', {}).get('full_name')} (DOB: {patient.get('date_of_birth')})")
+        print(
+            f"     Allergies: {len(clinical.get('allergies', []))}, "
+            f"Medications: {len(clinical.get('medications', []))}, "
+            f"Problems: {len(clinical.get('problems_and_diagnoses', []))}, "
+            f"Vitals: {len(clinical.get('vital_signs', []))}"
+        )
+
+
 def _print_summary(parsed_data: Dict[str, Any]) -> None:
     print("=" * 60)
     print("X12 EDI PARSER SUMMARY REPORT")
@@ -59,39 +93,7 @@ def _print_summary(parsed_data: Dict[str, Any]) -> None:
             tx_type = tx.get("transaction_type")
             tx_ctrl = tx.get("transaction_set_control_number")
             print(f"  -> Transaction #{tx_idx}: Type={tx_type} ControlNo={tx_ctrl}")
-
-            parsed_tx = tx.get("parsed_transaction", {})
-            if tx_type == "837":
-                claims = parsed_tx.get("claims", [])
-                print(f"     Claims Count: {len(claims)}")
-                for claim in claims:
-                    print(f"     Claim ID: {claim.get('claim_id')}, Charge: ${claim.get('total_claim_charge_amount')}")
-            elif tx_type == "835":
-                claims = parsed_tx.get("claims", [])
-                financial = parsed_tx.get("financial_information", {})
-                print(f"     Payment Amount: ${financial.get('total_payment_amount')}, Method: {financial.get('payment_method')}")
-                print(f"     Remittance Claims: {len(claims)}")
-            elif tx_type == "277":
-                req_att = parsed_tx.get("required_attachments", [])
-                print(f"     Required Attachments Flagged: {len(req_att)}")
-                for att in req_att:
-                    print(
-                        f"     - Type: {att.get('attachment_report_type_description')} "
-                        f"(Code: {att.get('attachment_report_type_code')}), "
-                        f"Transmission: {att.get('attachment_transmission_code')}"
-                    )
-            elif tx_type == "275":
-                clinical = parsed_tx.get("attached_clinical_data", {})
-                meta = clinical.get("document_metadata", {})
-                patient = clinical.get("patient_demographics", {})
-                print(f"     Clinical C-CDA Title: {meta.get('title')}")
-                print(f"     Patient: {patient.get('name', {}).get('full_name')} (DOB: {patient.get('date_of_birth')})")
-                print(
-                    f"     Allergies: {len(clinical.get('allergies', []))}, "
-                    f"Medications: {len(clinical.get('medications', []))}, "
-                    f"Problems: {len(clinical.get('problems_and_diagnoses', []))}, "
-                    f"Vitals: {len(clinical.get('vital_signs', []))}"
-                )
+            _print_transaction_summary(tx_type, tx.get("parsed_transaction", {}))
     print("=" * 60)
 
 

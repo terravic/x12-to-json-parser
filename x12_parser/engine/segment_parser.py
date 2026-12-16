@@ -47,14 +47,10 @@ class ParsedSegment:
         """Map raw elements to semantic field names and parse components."""
         comp_sep = self.delimiters.component_separator
         segment_id = self.segment_id
-        seg_map = SEGMENT_ELEMENT_MAP.get(segment_id.upper())
+        seg_map = SEGMENT_ELEMENT_MAP.get(segment_id.upper()) or {}
 
         for idx, elem_val in enumerate(self.raw_elements, start=1):
-            field_name = (
-                seg_map.get(idx, f"element_{idx:02d}")
-                if seg_map is not None
-                else f"element_{idx:02d}"
-            )
+            field_name = seg_map.get(idx, f"element_{idx:02d}")
             self.fields[field_name] = self._parse_element_value(
                 segment_id, idx, field_name, elem_val, comp_sep
             )

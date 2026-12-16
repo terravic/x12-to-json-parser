@@ -3,6 +3,7 @@ Tests for OpenAPI specification, Skill/Plugin manifests, and API Server.
 """
 
 import http.client
+from html.parser import HTMLParser
 import os
 import json
 import re
@@ -19,6 +20,60 @@ from unittest import mock
 from x12_parser.api.server import MAX_BODY_BYTES, X12APIRequestHandler, X12HTTPServer, _parse_port
 from x12_parser.ui.dashboard_generator import compute_dataset_telemetry, detect_host_system_theme
 from sample_data import read_sample
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class _ThemeSwitcherParser(HTMLParser):
+    """Extract .theme-switcher button attributes, inline SVG presence, and visible text nodes."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found_switcher = False
+        self._switcher_depth = 0
+        self._in_button = False
+        self._svg_depth = 0
+        self.buttons = []
+        self.outside_text = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if not self._switcher_depth:
+            classes = attr_map.get("class", "").split()
+            if tag == "div" and "theme-switcher" in classes:
+                self.found_switcher = True
+                self._switcher_depth = 1
+            return
+
+        if tag == "div":
+            self._switcher_depth += 1
+        elif tag == "button":
+            self._in_button = True
+            self.buttons.append({"attrs": attr_map, "has_svg": False, "text": []})
+        elif tag == "svg" and self._in_button:
+            self._svg_depth += 1
+            self.buttons[-1]["has_svg"] = True
+
+    def handle_endtag(self, tag):
+        if not self._switcher_depth:
+            return
+        if tag == "svg" and self._svg_depth:
+            self._svg_depth -= 1
+        elif tag == "button" and self._in_button:
+            self._in_button = False
+        elif tag == "div":
+            self._switcher_depth -= 1
+
+    def handle_data(self, data):
+        if not self._switcher_depth:
+            return
+        text = data.strip()
+        if not text:
+            return
+        if self._in_button:
+            self.buttons[-1]["text"].append(text)
+        else:
+            self.outside_text.append(text)
 
 
 class TestAPIAndManifests(unittest.TestCase):
@@ -39,8 +94,7 @@ class TestAPIAndManifests(unittest.TestCase):
         cls.server_thread.join(timeout=5)
 
     def test_openapi_json_schema(self):
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        openapi_file = os.path.join(project_root, "x12_parser", "api", "openapi.json")
+        openapi_file = os.path.join(_PROJECT_ROOT, "x12_parser", "api", "openapi.json")
         self.assertTrue(os.path.exists(openapi_file))
 
         with open(openapi_file, "r", encoding="utf-8") as f:
@@ -54,8 +108,7 @@ class TestAPIAndManifests(unittest.TestCase):
         self.assertIn("200", post_op["responses"])
 
     def test_ai_plugin_manifest(self):
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        manifest_file = os.path.join(project_root, "x12_parser", "manifests", "ai-plugin.json")
+        manifest_file = os.path.join(_PROJECT_ROOT, "x12_parser", "manifests", "ai-plugin.json")
         self.assertTrue(os.path.exists(manifest_file))
 
         with open(manifest_file, "r", encoding="utf-8") as f:
@@ -67,8 +120,7 @@ class TestAPIAndManifests(unittest.TestCase):
         self.assertIn("C-CDA XML", manifest.get("description_for_model", ""))
 
     def test_skill_manifest(self):
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        skill_file = os.path.join(project_root, "x12_parser", "manifests", "skill-manifest.json")
+        skill_file = os.path.join(_PROJECT_ROOT, "x12_parser", "manifests", "skill-manifest.json")
         self.assertTrue(os.path.exists(skill_file))
 
         with open(skill_file, "r", encoding="utf-8") as f:
@@ -160,8 +212,7 @@ class TestAPIAndManifests(unittest.TestCase):
             self.assertIn('id="theme-btn-system"', html)
 
     def test_design_md_compliance_and_root_dashboard(self):
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        root_dashboard = os.path.join(project_root, "dashboard.html")
+        root_dashboard = os.path.join(_PROJECT_ROOT, "dashboard.html")
         self.assertTrue(os.path.exists(root_dashboard))
 
         with open(root_dashboard, "r", encoding="utf-8") as f:
@@ -196,6 +247,56 @@ class TestAPIAndManifests(unittest.TestCase):
         self.assertIn("Interactive Relationship Node Map", html)
         self.assertIn("Structural Data Diagram", html)
         self.assertIn("Software Projection Fallback", html)
+
+    def _assert_icon_only_theme_switcher(self, html: str, label: str) -> None:
+        parser = _ThemeSwitcherParser()
+        parser.feed(html)
+        parser.close()
+        self.assertTrue(parser.found_switcher, f"Missing .theme-switcher in {label}")
+        self.assertEqual(len(parser.buttons), 3, f"Expected 3 theme buttons in {label}")
+        self.assertEqual(parser.outside_text, [], f"Unexpected text in .theme-switcher in {label}")
+
+        seen_modes = []
+        for btn in parser.buttons:
+            attrs = btn["attrs"]
+            mode = attrs.get("data-theme-mode")
+            self.assertIsNotNone(mode, f"Missing data-theme-mode in {label}")
+            seen_modes.append(mode)
+            self.assertTrue(attrs.get("title"), f"Missing title on {mode} button in {label}")
+            self.assertTrue(attrs.get("aria-label"), f"Missing aria-label on {mode} button in {label}")
+            self.assertIn(attrs.get("aria-pressed"), ("true", "false"), f"Invalid aria-pressed on {mode} button in {label}")
+            self.assertTrue(btn["has_svg"], f"Theme button {mode} missing inline SVG in {label}")
+            self.assertEqual(btn["text"], [], f"Theme button {mode} has visible text {btn['text']!r} in {label}")
+
+        self.assertEqual(seen_modes, ["light", "dark", "system"])
+        self.assertIn("prefers-color-scheme: dark", html)
+        self.assertRegex(html, r"try\s*\{\s*localStorage\.setItem\(")
+
+    def test_icon_only_theme_selector_all_dashboards(self):
+        from x12_parser import X12Parser
+
+        dashboard_rel_paths = [
+            "dashboard.html",
+            "docs/x12_mapping_dashboard.html",
+            "x12_parser/ui/x12_mapping_dashboard.html",
+            "docs/dashboard_837_claim.html",
+            "docs/dashboard_835_remittance.html",
+            "docs/dashboard_277_request.html",
+            "docs/dashboard_275_ccda.html",
+            "docs/dashboard_271_eligibility.html",
+            "docs/dashboard_278_prior_auth.html",
+        ]
+
+        with self.subTest(dashboard="generated_live"):
+            live_html = X12Parser.generate_dashboard(read_sample("sample_837_claim.x12"))
+            self._assert_icon_only_theme_switcher(live_html, "generated_live")
+
+        for rel_path in dashboard_rel_paths:
+            with self.subTest(dashboard=rel_path):
+                full_path = os.path.join(_PROJECT_ROOT, rel_path)
+                self.assertTrue(os.path.exists(full_path), f"Missing dashboard: {rel_path}")
+                with open(full_path, "r", encoding="utf-8") as f:
+                    self._assert_icon_only_theme_switcher(f.read(), rel_path)
 
     def test_server_sse_events_endpoint(self):
         url = f"{self.base_url}/v1/events?once=1"
@@ -238,11 +339,10 @@ class TestAPIAndManifests(unittest.TestCase):
         self.assertIn("SEGMENT_KB", html)
 
     def test_skill_visual_dashboard_references_and_scripts(self):
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        guide_file = os.path.join(project_root, "skills", "x12-healthcare-parser", "references", "visual_dashboard_guide.md")
-        specs_file = os.path.join(project_root, "skills", "x12-healthcare-parser", "references", "x12_json_mapping_specs.md")
-        script_file = os.path.join(project_root, "skills", "x12-healthcare-parser", "scripts", "generate_visual_dashboard.py")
-        example_file = os.path.join(project_root, "skills", "x12-healthcare-parser", "examples", "parse_and_visualize_example.py")
+        guide_file = os.path.join(_PROJECT_ROOT, "skills", "x12-healthcare-parser", "references", "visual_dashboard_guide.md")
+        specs_file = os.path.join(_PROJECT_ROOT, "skills", "x12-healthcare-parser", "references", "x12_json_mapping_specs.md")
+        script_file = os.path.join(_PROJECT_ROOT, "skills", "x12-healthcare-parser", "scripts", "generate_visual_dashboard.py")
+        example_file = os.path.join(_PROJECT_ROOT, "skills", "x12-healthcare-parser", "examples", "parse_and_visualize_example.py")
 
         self.assertTrue(os.path.exists(guide_file))
         self.assertTrue(os.path.exists(specs_file))
@@ -272,8 +372,7 @@ class TestAPIAndManifests(unittest.TestCase):
             self.assertIn("parsed_data", record)
             self.assertEqual(record["raw_x12"], raw_270)
 
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(project_root, "dashboard.html"), "r", encoding="utf-8") as f:
+        with open(os.path.join(_PROJECT_ROOT, "dashboard.html"), "r", encoding="utf-8") as f:
             html = f.read()
         for symbol in [
             "buildActiveStreamChartSpec",
@@ -449,8 +548,7 @@ class TestAPIAndManifests(unittest.TestCase):
     def test_packaging_subpackages_cli_and_skill_links(self):
         from setuptools import find_packages
 
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        pkgs = find_packages(where=project_root, include=["x12_parser", "x12_parser.*"])
+        pkgs = find_packages(where=_PROJECT_ROOT, include=["x12_parser", "x12_parser.*"])
         self.assertIn("x12_parser.api", pkgs)
         self.assertIn("x12_parser.ui", pkgs)
         self.assertIn("x12_parser.manifests", pkgs)
@@ -466,8 +564,8 @@ class TestAPIAndManifests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             out_json = os.path.join(tmpdir, "nested", "out.json")
             res = subprocess.run(
-                [sys.executable, "-m", "x12_parser.cli", os.path.join(project_root, "sample_data", "sample_270_inquiry.x12"), "-o", out_json, "--compact"],
-                cwd=project_root,
+                [sys.executable, "-m", "x12_parser.cli", os.path.join(_PROJECT_ROOT, "sample_data", "sample_270_inquiry.x12"), "-o", out_json, "--compact"],
+                cwd=_PROJECT_ROOT,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -480,7 +578,7 @@ class TestAPIAndManifests(unittest.TestCase):
 
             res_dir = subprocess.run(
                 [sys.executable, "-m", "x12_parser.cli", tmpdir],
-                cwd=project_root,
+                cwd=_PROJECT_ROOT,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -489,7 +587,7 @@ class TestAPIAndManifests(unittest.TestCase):
             self.assertIn("not a regular file", res_dir.stderr)
 
         # Every relative Markdown link in SKILL.md resolves to an existing file
-        skill_dir = os.path.join(project_root, "skills", "x12-healthcare-parser")
+        skill_dir = os.path.join(_PROJECT_ROOT, "skills", "x12-healthcare-parser")
         with open(os.path.join(skill_dir, "SKILL.md"), "r", encoding="utf-8") as f:
             skill_md = f.read()
         links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", skill_md)

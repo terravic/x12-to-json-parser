@@ -5,7 +5,7 @@ X12 837 (Health Care Claim - Professional & Institutional) Parser.
 from typing import Dict, List, Any, Optional
 from ..engine.segment_parser import ParsedSegment, safe_float
 from ..engine.dictionary import get_code_description
-from ._common import parse_bht, parse_dmg, parse_n3, parse_n4, parse_nm1
+from ._common import iter_hi_diagnoses, parse_bht, parse_dmg, parse_n3, parse_n4, parse_nm1
 
 _HEADER_ENTITY_ROLES = {
     "41": "submitter",
@@ -45,7 +45,6 @@ class Claims837Parser:
             "claims": [],
         }
 
-        current_entity_loop = ""
         current_entity_obj: Optional[Dict[str, Any]] = None
         current_subscriber: Optional[Dict[str, Any]] = None
         current_patient: Optional[Dict[str, Any]] = None
@@ -72,22 +71,21 @@ class Claims837Parser:
             elif seg_id == "NM1":
                 entity_code = fields.get("entity_identifier_code", "")
                 entity_info: Dict[str, Any] = parse_nm1(fields)
-                if current_claim is None:
-                    role = _HEADER_ENTITY_ROLES.get(entity_code)
-                    if role is not None:
-                        result[role] = entity_info
-                        current_entity_loop = role
-                        current_entity_obj = entity_info
-                        if entity_code == "IL":
-                            result["subscribers"].append(entity_info)
-                            current_subscriber = entity_info
-                        elif entity_code == "QC":
-                            current_patient = entity_info
-                else:
+                if current_claim is not None:
                     role = _CLAIM_ENTITY_ROLES.get(entity_code)
                     if role is not None:
                         current_claim[role] = entity_info
                         current_entity_obj = entity_info
+                    continue
+                role = _HEADER_ENTITY_ROLES.get(entity_code)
+                if role is not None:
+                    result[role] = entity_info
+                    current_entity_obj = entity_info
+                    if entity_code == "IL":
+                        result["subscribers"].append(entity_info)
+                        current_subscriber = entity_info
+                    elif entity_code == "QC":
+                        current_patient = entity_info
 
             elif seg_id == "N3" and current_entity_obj is not None:
                 current_entity_obj["address"] = parse_n3(fields)
@@ -95,7 +93,9 @@ class Claims837Parser:
             elif seg_id == "N4" and current_entity_obj is not None:
                 current_entity_obj["geographic_location"] = parse_n4(fields)
 
-            elif seg_id == "DMG" and current_entity_loop in ("subscriber", "patient") and current_entity_obj is not None:
+            elif seg_id == "DMG" and current_entity_obj is not None and (
+                current_entity_obj is current_subscriber or current_entity_obj is current_patient
+            ):
                 current_entity_obj["demographics"] = parse_dmg(fields)
 
             elif seg_id == "CLM":
@@ -130,13 +130,12 @@ class Claims837Parser:
                     current_claim["dates"][date_key] = date_val
 
             elif seg_id == "HI" and current_claim is not None:
-                for elem_v in fields.values():
-                    if isinstance(elem_v, dict) and elem_v.get("code"):
-                        current_claim["diagnoses"].append({
-                            "diagnosis_type": elem_v.get("qualifier", ""),
-                            "code": elem_v.get("code", ""),
-                            "present_on_admission": elem_v.get("present_on_admission", ""),
-                        })
+                for elem_v in iter_hi_diagnoses(fields):
+                    current_claim["diagnoses"].append({
+                        "diagnosis_type": elem_v.get("qualifier", ""),
+                        "code": elem_v.get("code", ""),
+                        "present_on_admission": elem_v.get("present_on_admission", ""),
+                    })
 
             elif seg_id == "PWK" and current_claim is not None:
                 pwk_type = fields.get("attachment_report_type_code", "")

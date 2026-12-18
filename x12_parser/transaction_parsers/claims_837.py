@@ -3,7 +3,7 @@ X12 837 (Health Care Claim - Professional & Institutional) Parser.
 """
 
 from typing import Dict, List, Any, Optional
-from ..engine.segment_parser import ParsedSegment, safe_float
+from ..engine.segment_parser import ParsedSegment, as_scalar, safe_float
 from ..engine.dictionary import get_code_description
 from ._common import iter_hi_diagnoses, parse_bht, parse_dmg, parse_n3, parse_n4, parse_nm1
 
@@ -65,11 +65,11 @@ class Claims837Parser:
                 current_claim = None
                 current_service_line = None
                 current_entity_obj = None
-                if fields.get("hierarchical_level_code", "") in ("20", "22"):
+                if as_scalar(fields.get("hierarchical_level_code", "")) in ("20", "22"):
                     current_patient = None
 
             elif seg_id == "NM1":
-                entity_code = fields.get("entity_identifier_code", "")
+                entity_code = as_scalar(fields.get("entity_identifier_code", ""))
                 entity_info: Dict[str, Any] = parse_nm1(fields)
                 if current_claim is not None:
                     role = _CLAIM_ENTITY_ROLES.get(entity_code)
@@ -120,8 +120,8 @@ class Claims837Parser:
                 current_service_line = None
 
             elif seg_id == "DTP" and current_claim is not None:
-                qualifier = fields.get("date_time_qualifier", "")
-                date_val = fields.get("date_time_period", "")
+                qualifier = as_scalar(fields.get("date_time_qualifier", ""))
+                date_val = as_scalar(fields.get("date_time_period", ""))
                 if current_service_line is not None:
                     current_service_line["service_date"] = date_val
                     current_service_line["date_qualifier"] = qualifier
@@ -138,14 +138,14 @@ class Claims837Parser:
                     })
 
             elif seg_id == "PWK" and current_claim is not None:
-                pwk_type = fields.get("attachment_report_type_code", "")
-                transmission_code = fields.get("attachment_transmission_code", "")
+                pwk_type = as_scalar(fields.get("attachment_report_type_code", ""))
+                transmission_code = as_scalar(fields.get("attachment_transmission_code", ""))
                 current_claim["attachments"].append({
                     "report_type_code": pwk_type,
                     "report_type_description": get_code_description("attachment_report_type_code", pwk_type) or "",
                     "transmission_code": transmission_code,
                     "transmission_description": get_code_description("attachment_transmission_code", transmission_code) or "",
-                    "attachment_control_number": fields.get("attachment_control_number", ""),
+                    "attachment_control_number": as_scalar(fields.get("attachment_control_number", "")),
                 })
 
             elif seg_id == "LX" and current_claim is not None:

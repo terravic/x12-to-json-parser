@@ -3,7 +3,7 @@ X12 278 (Health Care Services Review - Prior Authorization Request & Response) P
 """
 
 from typing import Dict, List, Any, Optional
-from ..engine.segment_parser import ParsedSegment
+from ..engine.segment_parser import ParsedSegment, as_scalar
 from ..engine.dictionary import get_code_description
 from ._common import iter_hi_diagnoses, parse_bht
 
@@ -35,12 +35,12 @@ class PriorAuthParser:
             if seg_id == "BHT":
                 result["beginning_of_hierarchical_transaction"] = parse_bht(fields)
 
-            elif seg_id == "HL" and fields.get("hierarchical_level_code", "") in ("20", "21", "22"):
+            elif seg_id == "HL" and as_scalar(fields.get("hierarchical_level_code", "")) in ("20", "21", "22"):
                 current_event = None
                 current_service = None
 
             elif seg_id == "NM1":
-                entity_code = fields.get("entity_identifier_code", "")
+                entity_code = as_scalar(fields.get("entity_identifier_code", ""))
                 entity_info = {
                     "entity_identifier_code": entity_code,
                     "name_last_or_organization": fields.get("name_last_or_organization_name", ""),
@@ -71,11 +71,11 @@ class PriorAuthParser:
                 current_service = None
 
             elif seg_id == "HCR":
-                action_code = fields.get("action_code", "")
+                action_code = as_scalar(fields.get("action_code", ""))
                 hcr_info = {
                     "action_code": action_code,
                     "action_description": get_code_description("action_code", action_code) or "",
-                    "review_identification_number": fields.get("review_identification_number", ""),
+                    "review_identification_number": as_scalar(fields.get("review_identification_number", "")),
                     "approval_status": _APPROVAL_STATUS_BY_ACTION.get(action_code, "Pended"),
                 }
                 if current_service is not None:
@@ -96,12 +96,12 @@ class PriorAuthParser:
                 current_event["services"].append(current_service)
 
             elif seg_id == "PWK" and current_event is not None:
-                pwk_type = fields.get("attachment_report_type_code", "")
+                pwk_type = as_scalar(fields.get("attachment_report_type_code", ""))
                 current_event["paperwork_attachment"] = {
                     "attachment_report_type_code": pwk_type,
                     "report_type_description": get_code_description("attachment_report_type_code", pwk_type) or "",
-                    "transmission_code": fields.get("attachment_transmission_code", ""),
-                    "control_number": fields.get("attachment_control_number", ""),
+                    "transmission_code": as_scalar(fields.get("attachment_transmission_code", "")),
+                    "control_number": as_scalar(fields.get("attachment_control_number", "")),
                 }
 
         return result

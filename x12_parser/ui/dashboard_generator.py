@@ -14,12 +14,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ..engine.segment_parser import safe_float
+from ..engine.segment_parser import as_scalar, safe_float
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SYSTEM_THEME_LOCK = threading.Lock()
@@ -228,7 +229,7 @@ def _validate_envelope_controls(
                 rule_id, scope, check, expected, observed, "PASS" if expected == observed else "ERROR"
             ))
 
-    se_count_decl = str(se_fields.get("number_of_included_segments", "")).strip()
+    se_count_decl = as_scalar(se_fields.get("number_of_included_segments", "")).strip()
     se_count_obs = len(tx_segments)
     if se_count_decl.isdigit() and se_count_obs > 0:
         decl_int = int(se_count_decl)
@@ -299,8 +300,9 @@ def _telemetry_277(parsed_tx: Dict[str, Any]) -> Tuple[Dict[str, float], List[Di
     if pended_exposure == 0.0:
         for cs in parsed_tx.get("claim_statuses") or []:
             for stc in cs.get("status_information") or []:
-                cat = (stc.get("status_composite") or {}).get("category_code", "")
-                if str(cat).startswith("R") or stc.get("action_code") == "A4":
+                sc = stc.get("status_composite")
+                cat = as_scalar(sc.get("category_code", "")) if isinstance(sc, dict) else as_scalar(sc)
+                if cat.startswith("R") or as_scalar(stc.get("action_code")) == "A4":
                     pended_exposure += safe_float(stc.get("total_submitted_charges"))
     validations: List[Dict[str, str]] = []
     if req_att:
@@ -440,12 +442,12 @@ def compute_dataset_telemetry(
 
     stratum_counts = _count_stratum_segments(parsed_data, groups)
 
-    isa_ctrl = str(isa_fields.get("interchange_control_number", "")).strip()
-    iea_ctrl = str(iea_fields.get("interchange_control_number", "")).strip()
-    gs_ctrl = str(gs_fields.get("group_control_number", first_group.get("group_control_number", ""))).strip()
-    ge_ctrl = str(ge_fields.get("group_control_number", "")).strip()
-    st_ctrl = str(st_fields.get("transaction_set_control_number", first_tx.get("transaction_set_control_number", ""))).strip()
-    se_ctrl = str(se_fields.get("transaction_set_control_number", "")).strip()
+    isa_ctrl = as_scalar(isa_fields.get("interchange_control_number", "")).strip()
+    iea_ctrl = as_scalar(iea_fields.get("interchange_control_number", "")).strip()
+    gs_ctrl = as_scalar(gs_fields.get("group_control_number", first_group.get("group_control_number", ""))).strip()
+    ge_ctrl = as_scalar(ge_fields.get("group_control_number", "")).strip()
+    st_ctrl = as_scalar(st_fields.get("transaction_set_control_number", first_tx.get("transaction_set_control_number", ""))).strip()
+    se_ctrl = as_scalar(se_fields.get("transaction_set_control_number", "")).strip()
 
     validations = _validate_envelope_controls(
         isa_ctrl, iea_ctrl, gs_ctrl, ge_ctrl, st_ctrl, se_ctrl, se_fields, tx_segments
@@ -479,7 +481,7 @@ def compute_dataset_telemetry(
         "tx_type": tx_type,
         "tx_label": TX_LABELS.get(tx_type, f"EDI X12 {tx_type} Transaction"),
         "isa_control_number": isa_ctrl or "000000001",
-        "gs_version": gs_fields.get("version_release_industry_identifier_code") or first_group.get("version") or "005010",
+        "gs_version": as_scalar(gs_fields.get("version_release_industry_identifier_code") or first_group.get("version") or "005010"),
         "stratum_counts": stratum_counts,
         "financials": {k: round(v, 2) for k, v in financials.items()},
         "validation_status": overall_status,
@@ -525,6 +527,7 @@ def _load_workspace_sample_datasets_with_json() -> Tuple[List[Dict[str, Any]], L
 
     datasets: List[Dict[str, Any]] = []
     dataset_jsons: List[str] = []
+    had_error = False
     for idx, fname in enumerate(ordered_files):
         fpath = sample_dir / fname
         rel_path = fpath.relative_to(_PROJECT_ROOT).as_posix()
@@ -543,13 +546,15 @@ def _load_workspace_sample_datasets_with_json() -> Tuple[List[Dict[str, Any]], L
             datasets.append(record)
             dataset_jsons.append(_dump_html_json(record))
         except Exception:
+            had_error = True
             continue
 
-    with _SAMPLE_CACHE_LOCK:
-        _SAMPLE_CACHE_KEY = cache_key
-        _SAMPLE_CACHE_DATA = datasets
-        _SAMPLE_CACHE_JSON = dataset_jsons
-        return list(datasets), list(dataset_jsons)
+    if not had_error:
+        with _SAMPLE_CACHE_LOCK:
+            _SAMPLE_CACHE_KEY = cache_key
+            _SAMPLE_CACHE_DATA = datasets
+            _SAMPLE_CACHE_JSON = dataset_jsons
+    return list(datasets), list(dataset_jsons)
 
 
 def _load_workspace_sample_datasets() -> List[Dict[str, Any]]:
@@ -748,8 +753,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     .ctrl-input:focus,
     .ctrl-select:focus {
-      outline: none;
       background-color: var(--bg-subtle);
+    }
+
+    .ctrl-input:focus-visible,
+    .ctrl-select:focus-visible,
+    .ctrl-btn:focus-visible,
+    .tab-btn:focus-visible,
+    .mini-btn:focus-visible,
+    .drop-area:focus-visible,
+    textarea.edi-textarea:focus-visible {
+      outline: 2px solid var(--viz-indigo);
+      outline-offset: -1px;
     }
 
     .ctrl-btn {
@@ -1389,7 +1404,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     textarea.edi-textarea:focus {
-      outline: none;
+      border-color: var(--viz-indigo);
     }
 
     .hidden {
@@ -1486,26 +1501,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- NAVIGATION TABS -->
     <nav class="view-nav" id="tabBar" aria-label="Dashboard Sections">
-      <div class="tab-list">
-        <button type="button" onclick="switchTab('studio')" id="tabBtn-studio" class="tab-btn active">
+      <div class="tab-list" role="tablist">
+        <button type="button" role="tab" aria-selected="true" onclick="switchTab('studio')" id="tabBtn-studio" class="tab-btn active">
           Workspace Studio
         </button>
-        <button type="button" onclick="switchTab('explorer')" id="tabBtn-explorer" class="tab-btn">
+        <button type="button" role="tab" aria-selected="false" onclick="switchTab('explorer')" id="tabBtn-explorer" class="tab-btn">
           Interactive X12 &amp; JSON Explorer
         </button>
-        <button type="button" onclick="switchTab('overview')" id="tabBtn-overview" class="tab-btn">
+        <button type="button" role="tab" aria-selected="false" onclick="switchTab('overview')" id="tabBtn-overview" class="tab-btn">
           Transaction &amp; Provenance
         </button>
-        <button type="button" onclick="switchTab('clinical')" id="tabBtn-clinical" class="tab-btn">
+        <button type="button" role="tab" aria-selected="false" onclick="switchTab('clinical')" id="tabBtn-clinical" class="tab-btn">
           C-CDA Clinical Payload
         </button>
-        <button type="button" onclick="switchTab('raw_edi')" id="tabBtn-raw_edi" class="tab-btn">
+        <button type="button" role="tab" aria-selected="false" onclick="switchTab('raw_edi')" id="tabBtn-raw_edi" class="tab-btn">
           Raw X12 File
         </button>
-        <button type="button" onclick="switchTab('json')" id="tabBtn-json" class="tab-btn">
+        <button type="button" role="tab" aria-selected="false" onclick="switchTab('json')" id="tabBtn-json" class="tab-btn">
           Structured JSON
         </button>
-        <button type="button" onclick="switchTab('mapping_guide')" id="tabBtn-mapping_guide" class="tab-btn">
+        <button type="button" role="tab" aria-selected="false" onclick="switchTab('mapping_guide')" id="tabBtn-mapping_guide" class="tab-btn">
           Field Mapping Spec
         </button>
       </div>
@@ -1856,7 +1871,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <p class="pane-subtitle" id="specSubtitle">Deterministic field dictionary mapping X12 segments to structured JSON paths</p>
         </div>
         <div class="pane-actions">
-          <input type="text" id="specFilterInput" class="ctrl-input" style="height:28px;width:230px;font-size:0.75rem" onkeyup="filterSpecTable()" placeholder="Search segment or JSON path...">
+          <input type="text" id="specFilterInput" class="ctrl-input" style="height:28px;width:230px;font-size:0.75rem" oninput="filterSpecTable()" placeholder="Search segment or JSON path...">
         </div>
       </div>
       <div class="table-scroll">
@@ -1897,7 +1912,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <button type="button" class="mini-btn" id="btnCloseUploadModalTop" onclick="closeUploadModal()">Close</button>
       </div>
       <div style="padding:16px;display:flex;flex-direction:column;gap:12px">
-        <div id="dropZone" class="drop-area">
+        <div id="dropZone" class="drop-area" tabindex="0" role="button" aria-label="Select or drop an X12 transaction file">
           <p style="font-weight:600;font-size:0.82rem">Drop any .x12, .edi, or .txt transaction file here, or click to select</p>
           <p style="font-size:0.74rem;color:var(--text-secondary);margin-top:3px">Supports 837, 835, 270, 271, 277, 275 (raw or Base64 HL7 C-CDA XML), and 278</p>
           <p id="uploadedFileBadge" class="mono tone-teal" style="font-size:0.74rem;margin-top:6px"></p>
@@ -2051,12 +2066,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { firstGroup, firstTx, parsedTx, txType };
     }
 
+    function safeNum(v, fallback = 0) {
+      if (v === null || v === undefined || v === '' || typeof v === 'boolean') return fallback;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    }
+
     function formatBenefitTerm(b) {
-      if (b.monetary_amount !== null && b.monetary_amount !== undefined) {
-        return '$' + Number(b.monetary_amount).toFixed(2);
+      const mon = safeNum(b.monetary_amount, null);
+      if (mon !== null) {
+        return '$' + mon.toFixed(2);
       }
-      if (b.percent !== null && b.percent !== undefined && b.percent !== '') {
-        const pct = Number(b.percent);
+      const pct = safeNum(b.percent, null);
+      if (pct !== null) {
         return (pct <= 1 ? pct * 100 : pct).toFixed(0) + '%';
       }
       return 'Active Coverage';
@@ -2352,16 +2374,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const sub = parsedTx.subscriber || {};
         const bens = sub.eligibility_benefits || parsedTx.eligibility_benefits || [];
         const activeBen = bens.find(b => b.eligibility_code === '1');
-        const copayBen = bens.find(b => b.eligibility_code === 'B' && b.monetary_amount !== null && b.monetary_amount !== undefined);
-        const dedBen = bens.find(b => b.eligibility_code === 'C' && b.monetary_amount !== null && b.monetary_amount !== undefined);
-        const coinsBen = bens.find(b => b.eligibility_code === 'A' && b.percent !== null && b.percent !== undefined);
+        const copayBen = bens.find(b => b.eligibility_code === 'B' && safeNum(b.monetary_amount, null) !== null);
+        const dedBen = bens.find(b => b.eligibility_code === 'C' && safeNum(b.monetary_amount, null) !== null);
+        const coinsBen = bens.find(b => b.eligibility_code === 'A' && safeNum(b.percent, null) !== null);
+        const coinsPct = coinsBen ? safeNum(coinsBen.percent, 0) : 0;
+        const coinsDisplay = (coinsPct <= 1 ? coinsPct * 100 : coinsPct).toFixed(0);
         const costParts = [];
-        if (copayBen) costParts.push(`$${Number(copayBen.monetary_amount).toFixed(0)} Copay`);
-        if (dedBen) costParts.push(`$${Number(dedBen.monetary_amount).toFixed(0)} Ded`);
-        if (!costParts.length && coinsBen) costParts.push(`${(Number(coinsBen.percent) * 100).toFixed(0)}% Coins`);
+        if (copayBen) costParts.push(`$${safeNum(copayBen.monetary_amount, 0).toFixed(0)} Copay`);
+        if (dedBen) costParts.push(`$${safeNum(dedBen.monetary_amount, 0).toFixed(0)} Ded`);
+        if (!costParts.length && coinsBen) costParts.push(`${coinsDisplay}% Coins`);
         cells.push({ label: 'Benefit Rows', val: `${bens.length} EB Loops`, tone: 'tone-emerald', sub: `Member: ${sub.identification_code || 'Verified'}` });
         cells.push({ label: 'Coverage Status', val: activeBen ? 'Active (EB*1)' : (bens[0] ? `EB*${bens[0].eligibility_code}` : 'Response'), tone: 'tone-teal', sub: (activeBen && activeBen.plan_coverage_description) || 'Eligibility Response' });
-        cells.push({ label: 'Cost Sharing', val: costParts.join(' / ') || `${bens.length} Terms`, tone: 'tone-amber', sub: coinsBen ? `${(Number(coinsBen.percent) * 100).toFixed(0)}% Coinsurance` : 'Loop 2110C Schedule' });
+        cells.push({ label: 'Cost Sharing', val: costParts.join(' / ') || `${bens.length} Terms`, tone: 'tone-amber', sub: coinsBen ? `${coinsDisplay}% Coinsurance` : 'Loop 2110C Schedule' });
       } else if (txType === '270') {
         const sub = parsedTx.subscriber || {};
         const inqs = parsedTx.inquiries || [];
@@ -3513,6 +3537,79 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     /* ==========================================================================
        SYNCHRONIZED SEGMENT-TO-JSON EXPLORER
        ========================================================================== */
+    function splitRawX12Segments(rawEdi, delimSeg, delimElem) {
+      const raw = (rawEdi || '').replace(/^\uFEFF/, '');
+      const segments = [];
+      const n = raw.length;
+      const termLen = delimSeg.length || 1;
+      const bdsPrefix = 'BDS' + delimElem;
+      const binPrefix = 'BIN' + delimElem;
+      let i = 0;
+
+      while (i < n) {
+        while (i < n && (raw[i] === '\r' || raw[i] === '\n' || raw[i] === '\t' || raw[i] === ' ')) i++;
+        if (i >= n) break;
+
+        if (raw.startsWith(bdsPrefix, i) || raw.startsWith(binPrefix, i)) {
+          const isBds = raw.startsWith(bdsPrefix, i);
+          let payloadStart = i + 4;
+          const firstTerm = raw.indexOf(delimSeg, payloadStart);
+          if (isBds) {
+            const filterEnd = raw.indexOf(delimElem, payloadStart);
+            if (filterEnd === -1 || (firstTerm !== -1 && firstTerm < filterEnd)) {
+              const endPos = firstTerm === -1 ? n : firstTerm;
+              segments.push(raw.slice(i, endPos).trim());
+              i = firstTerm === -1 ? n : firstTerm + termLen;
+              continue;
+            }
+            payloadStart = filterEnd + 1;
+          }
+          const lenEnd = raw.indexOf(delimElem, payloadStart);
+          const curTerm = raw.indexOf(delimSeg, payloadStart);
+          if (lenEnd === -1 || (curTerm !== -1 && curTerm < lenEnd)) {
+            const endPos = curTerm === -1 ? n : curTerm;
+            segments.push(raw.slice(i, endPos).trim());
+            i = curTerm === -1 ? n : curTerm + termLen;
+            continue;
+          }
+          const declaredLen = parseInt(raw.slice(payloadStart, lenEnd).trim(), 10);
+          const dataStart = lenEnd + 1;
+          let termIdx = -1;
+          if (Number.isFinite(declaredLen) && declaredLen > 0 && dataStart + declaredLen <= n) {
+            // Advance past byte/char payload before scanning for segment terminator
+            const probeEnd = Math.min(n, dataStart + declaredLen);
+            if (raw.startsWith(delimSeg, probeEnd)) {
+              termIdx = probeEnd;
+            } else {
+              const xmlClose = raw.indexOf('</ClinicalDocument>', dataStart);
+              if (xmlClose !== -1) {
+                termIdx = raw.indexOf(delimSeg, xmlClose + 19);
+              }
+              if (termIdx === -1) termIdx = raw.indexOf(delimSeg, probeEnd);
+            }
+          } else {
+            const xmlClose = raw.indexOf('</ClinicalDocument>', dataStart);
+            if (xmlClose !== -1) {
+              termIdx = raw.indexOf(delimSeg, xmlClose + 19);
+            }
+            if (termIdx === -1) termIdx = raw.indexOf(delimSeg, dataStart);
+          }
+          const endPos = termIdx === -1 ? n : termIdx;
+          const segStr = raw.slice(i, endPos).trim();
+          if (segStr) segments.push(segStr);
+          i = termIdx === -1 ? n : termIdx + termLen;
+          continue;
+        }
+
+        const termIdx = raw.indexOf(delimSeg, i);
+        const endPos = termIdx === -1 ? n : termIdx;
+        const segStr = raw.slice(i, endPos).replace(/^[\r\n ]+|[\r\n ]+$/g, '');
+        if (segStr) segments.push(segStr);
+        i = termIdx === -1 ? n : termIdx + termLen;
+      }
+      return segments;
+    }
+
     function buildSegmentIndex(data, rawEdi) {
       ALL_SEGMENTS = [];
       const delimSeg = ((data.delimiters || {}).segment_terminator) || '~';
@@ -3547,7 +3644,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (data.interchange_trailer.line_number) parsedSegMap[data.interchange_trailer.line_number] = data.interchange_trailer;
       }
 
-      const lines = (rawEdi || '').replace(/^\uFEFF/, '').split(delimSeg).map(l => l.trim()).filter(Boolean);
+      const lines = splitRawX12Segments(rawEdi, delimSeg, delimElem);
       lines.forEach((line, idx) => {
         const lineNum = idx + 1;
         const parts = line.split(delimElem);
@@ -3799,7 +3896,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         { label: 'Functional Group (GS01/GS06)', val: `${firstGroup.functional_identifier_code || gs.functional_identifier_code || 'HC'} #${firstGroup.group_control_number || gs.group_control_number || '1'}` },
         { label: 'Implementation Spec (GS08)', val: firstGroup.version || gs.version_release_industry_identifier_code || meta.gs_version || '005010' },
         { label: 'Set Control # (ST01/ST02)', val: `ST*${firstTx.transaction_type || meta.tx_type}*${firstTx.transaction_set_control_number || '0001'}` },
-        { label: 'Detected Delimiters', val: `Elem '${delims.element_separator || '*'}' | Comp '${delims.component_separator || ':'}' | Seg '${(delims.segment_terminator || '~') === '\n' ? '\\n' : (delims.segment_terminator || '~')}'` }
+        { label: 'Detected Delimiters', val: `Elem '${delims.element_separator || '*'}' | Comp '${delims.component_separator || ':'}' | Seg '${(delims.segment_terminator || '~') === '\r\n' ? '\\r\\n' : ((delims.segment_terminator || '~') === '\n' ? '\\n' : (delims.segment_terminator || '~'))}'` }
       ];
 
       grid.innerHTML = items.map(it => `
@@ -3836,9 +3933,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const idCode = o.identification_code ? `${o.identification_code_qualifier || 'ID'}: ${o.identification_code}` : 'Role Verified';
         const addr = o.address || {};
         const geo = o.geographic_location || {};
+        const demo = o.demographics || {};
+        const dob = o.date_of_birth || demo.date_of_birth || '';
+        const gender = o.gender || demo.gender || '';
         const loc = addr.address_line_1
           ? `${addr.address_line_1}, ${geo.city || ''} ${geo.state || ''} ${geo.postal_code || ''}`.trim()
-          : (o.date_of_birth ? `DOB: ${o.date_of_birth}${o.gender ? ' | Sex: ' + o.gender : ''}` : `Active in ${meta ? meta.tx_type : 'X12'} Loop`);
+          : (dob ? `DOB: ${dob}${gender ? ' | Sex: ' + gender : ''}` : `Active in ${meta ? meta.tx_type : 'X12'} Loop`);
         cards.push(`
           <div class="flat-cell">
             <span class="detail-kv-label ${c.tone}">${escapeHtml(c.role)}</span>
@@ -4103,7 +4203,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         <td class="mono tone-emerald" style="font-weight:600">${escapeHtml(r.action_code)}</td>
                         <td>${escapeHtml(r.action_description || r.approval_status || 'Certified in Total')}</td>
                         <td class="mono">${escapeHtml(r.review_identification_number || 'N/A')}</td>
-                        <td class="mono">${chg > 0 ? '$' + chg.toFixed(2) + ' (' + escapeHtml(sv.unit_count || 1) + ' u)' : 'Authorized'}</td>
+                        <td class="mono">${chg > 0 ? '$' + chg.toFixed(2) + ' (' + escapeHtml(sv.service_unit_count || sv.unit_count || 1) + ' u)' : 'Authorized'}</td>
                       </tr>
                     `;
                   }).join('')}
@@ -4215,8 +4315,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const partners = CURRENT_PARTNERS || resolveTradingPartners(tx);
       const ptObj = partners.patient || {};
       const dmgSeg = ALL_SEGMENTS.find(s => s.segment_id === 'DMG');
-      const dob = ptObj.date_of_birth || (dmgSeg && dmgSeg.elements[1]) || 'Not carried in stream';
-      const sex = ptObj.gender || (dmgSeg && dmgSeg.elements[2]) || 'N/A';
+      const ptDemo = ptObj.demographics || {};
+      const dob = ptObj.date_of_birth || ptDemo.date_of_birth || (dmgSeg && dmgSeg.elements[1]) || 'Not carried in stream';
+      const sex = ptObj.gender || ptDemo.gender || (dmgSeg && dmgSeg.elements[2]) || 'N/A';
       const ptName = ptObj._displayName || 'No patient loop in stream';
       const ptId = ptObj.identification_code || 'N/A';
 
@@ -4424,7 +4525,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
        ========================================================================== */
     function switchTab(tabId) {
       document.querySelectorAll('#tabBar .tab-btn').forEach(btn => {
-        btn.classList.toggle('active', btn.id === `tabBtn-${tabId}`);
+        const isActive = btn.id === `tabBtn-${tabId}`;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
       });
 
       const visibleIds = new Set(TAB_VISIBLE_SECTIONS[tabId] || []);
@@ -4463,11 +4566,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       navigator.clipboard.writeText(text).then(() => {
         const b = document.getElementById(btnId);
         if (b) {
-          const prev = b.textContent;
+          if (!b.dataset.origLabel) b.dataset.origLabel = b.textContent;
+          if (b._copyTimer) clearTimeout(b._copyTimer);
           b.textContent = 'Copied';
-          setTimeout(() => { b.textContent = prev; }, 1300);
+          b._copyTimer = setTimeout(() => {
+            b.textContent = b.dataset.origLabel;
+            b._copyTimer = null;
+          }, 1300);
         }
-      });
+      }).catch(() => {});
     }
 
     function copyActiveJsonSubtree() {
@@ -4489,7 +4596,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       a.href = url;
       a.download = filename;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     function downloadJsonFile() {
@@ -4527,14 +4634,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
     }
 
+    function decodeBase64Utf8(b64) {
+      const bin = atob(b64);
+      if (typeof TextDecoder !== 'undefined') {
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new TextDecoder('utf-8').decode(bytes);
+      }
+      return bin;
+    }
+
     function parseEmbeddedCcdaXmlClient(rawXmlCandidate) {
       if (!rawXmlCandidate) return null;
-      let xmlStr = String(rawXmlCandidate).trim();
+      let xmlStr = String(rawXmlCandidate).replace(/^\uFEFF/, '').trim();
       if (!xmlStr.includes('<ClinicalDocument') && !xmlStr.startsWith('<?xml')) {
         try {
           const cleaned = xmlStr.replace(/\s+/g, '');
           if (cleaned.length > 24 && /^[A-Za-z0-9+/=]+$/.test(cleaned)) {
-            const decoded = atob(cleaned);
+            const decoded = decodeBase64Utf8(cleaned).replace(/^\uFEFF/, '').trim();
             if (decoded.includes('<ClinicalDocument') || decoded.includes('<?xml')) {
               xmlStr = decoded;
             }
@@ -4546,6 +4663,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       try {
         const doc = new DOMParser().parseFromString(xmlStr, 'text/xml');
+        const parseErr = doc.getElementsByTagName('parsererror')[0] || doc.getElementsByTagNameNS('*', 'parsererror')[0];
+        if (parseErr) {
+          return { error: 'Malformed C-CDA XML payload: ' + (parseErr.textContent || 'XML parse error').trim().slice(0, 160) };
+        }
         const byLocal = (root, tag) => Array.from(root.getElementsByTagNameNS('*', tag));
         const firstLocal = (root, tag) => root.getElementsByTagNameNS('*', tag)[0] || null;
 
@@ -4692,7 +4813,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
-      const rawSegs = trimmed.split(segTerm).map(s => s.replace(/^[\r\n]+|[\r\n]+$/g, '').trim()).filter(Boolean);
+      const rawSegs = splitRawX12Segments(trimmed, segTerm, elemSep);
 
       let isaHeader = {}, ieaTrailer = {}, gsHeader = {}, geTrailer = {}, stHeader = {}, seTrailer = {};
       let txType = 'X12', txCtrl = '0001', gsCtrl = '1', gsFunc = 'HC', gsVer = '005010', isaCtrl = '000000001';
@@ -4762,9 +4883,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           } else if (id === 'BGN') {
             parsedTx.beginning_segment = { purpose_code: p[1] || '', reference_identification: p[2] || '', date: p[3] || '' };
           } else if (id === 'BPR') {
-            parsedTx.financial_information = { transaction_handling_code: p[1] || 'I', total_payment_amount: parseFloat(p[2] || 0) || 0, credit_debit_flag: p[3] || 'C', payment_method: p[4] || 'ACH', payment_effective_date: p[16] || '' };
+            parsedTx.financial_information = { transaction_handling_code: p[1] || 'I', total_payment_amount: safeNum(p[2], 0), credit_debit_flag: p[3] || 'C', payment_method: p[4] || 'ACH', payment_effective_date: p[16] || '' };
           } else if (id === 'TRN') {
-            parsedTx.reassociation_trace = { trace_type_code: p[1] || '1', reference_identification: p[2] || '', originating_company_identifier: p[3] || '' };
+            parsedTx.reassociation_trace = { trace_type_code: p[1] || '1', check_or_eft_trace_number: p[2] || '', reference_identification: p[2] || '', originating_company_identifier: p[3] || '' };
           } else if (id === 'NM1') {
             const qual = (p[1] || '').trim();
             const ent = {
@@ -4810,7 +4931,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const posParts = (p[5] || '').split(compSep);
             parsedTx.claims.push({
               claim_id: p[1] || 'CLM-1',
-              total_claim_charge_amount: parseFloat(p[2] || 0) || 0,
+              total_claim_charge_amount: safeNum(p[2], 0),
               facility_code: posParts[0] || '11',
               diagnoses: [],
               service_lines: []
@@ -4828,7 +4949,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           } else if (id === 'SV1' || id === 'SV2') {
             const procField = id === 'SV1' ? (p[1] || '') : (p[2] || p[1] || '');
             const procParts = procField.split(compSep);
-            const chargeAmt = parseFloat(id === 'SV1' ? (p[2] || 0) : (p[3] || 0)) || 0;
+            const chargeAmt = safeNum(id === 'SV1' ? p[2] : p[3], 0);
             const unitCnt = id === 'SV1' ? (p[4] || '1') : (p[5] || '1');
             const posCode = id === 'SV1' ? (p[5] || '11') : '21';
             const lineObj = {
@@ -4848,9 +4969,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               patient_control_number: p[1] || 'CLP-1',
               claim_status_code: p[2] || '1',
               claim_status_description: FALLBACK_CLP_STATUS[p[2]] || `Status ${p[2] || '1'}`,
-              total_claim_charge_amount: parseFloat(p[3] || 0) || 0,
-              claim_payment_amount: parseFloat(p[4] || 0) || 0,
-              patient_responsibility_amount: parseFloat(p[5] || 0) || 0,
+              total_claim_charge_amount: safeNum(p[3], 0),
+              claim_payment_amount: safeNum(p[4], 0),
+              patient_responsibility_amount: safeNum(p[5], 0),
               payer_claim_control_number: p[7] || '',
               adjustments: [],
               service_lines: []
@@ -4867,14 +4988,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 group_code: grp,
                 group_description: FALLBACK_CAS_GROUP[grp] || 'Adjustment',
                 reason_code: p[k],
-                adjustment_amount: parseFloat(p[k + 1] || 0) || 0,
+                adjustment_amount: safeNum(p[k + 1], 0),
                 quantity: p[k + 2] || '1'
               });
             }
           } else if (id === 'SVC' && parsedTx.claims.length > 0) {
             const procParts = (p[1] || '').split(compSep);
-            const chg = parseFloat(p[2] || 0) || 0;
-            const pay = parseFloat(p[3] || 0) || 0;
+            const chg = safeNum(p[2], 0);
+            const pay = safeNum(p[3], 0);
             current835ServiceLine = {
               procedure: { raw: p[1] || '', code: procParts[1] || p[1] || 'SVC' },
               line_charge_amount: chg,
@@ -4888,7 +5009,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const catCode = stcParts[0] || '';
             const actionCode = p[3] || '';
             if (catCode.startsWith('R') || actionCode === 'A4') {
-              const chgAmt = parseFloat(p[4] || 0) || 0;
+              const chgAmt = safeNum(p[4], 0);
               parsedTx.required_attachments.push({
                 status_category_code: catCode || 'R4',
                 status_code: stcParts[1] || '',
@@ -4932,8 +5053,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               insurance_type_code: p[4] || '',
               plan_coverage_description: p[5] || '',
               time_period_qualifier: p[6] || '',
-              monetary_amount: p[7] !== undefined && p[7] !== '' ? parseFloat(p[7]) : null,
-              percent: p[8] !== undefined && p[8] !== '' ? parseFloat(p[8]) : null
+              monetary_amount: safeNum(p[7], null),
+              percent: safeNum(p[8], null)
             });
             if (parsedTx.subscriber) parsedTx.subscriber.eligibility_benefits = parsedTx.eligibility_benefits;
           } else if (id === 'UM') {
@@ -5195,11 +5316,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function initUploadControls() {
       const dropZone = document.getElementById('dropZone');
       const fileInput = document.getElementById('fileInput');
+      const modal = document.getElementById('uploadModal');
+      if (modal) {
+        modal.addEventListener('click', e => {
+          if (e.target === modal) closeUploadModal();
+        });
+        document.addEventListener('keydown', e => {
+          if (e.key === 'Escape' && modal.classList.contains('open')) {
+            closeUploadModal();
+          }
+        });
+      }
       if (!dropZone || !fileInput) return;
 
-      dropZone.addEventListener('click', () => {
+      const triggerPicker = () => {
         fileInput.value = '';
         fileInput.click();
+      };
+      dropZone.addEventListener('click', triggerPicker);
+      dropZone.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          triggerPicker();
+        }
       });
       dropZone.addEventListener('dragover', e => { e.preventDefault(); });
       dropZone.addEventListener('drop', e => {
@@ -5394,7 +5533,7 @@ def save_html_dashboard(
     title: str = "EDI X12 Semantic Mapping Engine",
     source_path: str = "inline_stream.x12",
 ) -> str:
-    """Generate and write standalone HTML dashboard to disk."""
+    """Generate and atomically write standalone HTML dashboard to disk."""
     html_content = generate_html_dashboard(
         parsed_data=parsed_data,
         raw_x12=raw_x12,
@@ -5403,7 +5542,26 @@ def save_html_dashboard(
     )
     abs_out = Path(output_path).resolve()
     abs_out.parent.mkdir(parents=True, exist_ok=True)
-    abs_out.write_text(html_content, encoding="utf-8")
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(abs_out.parent),
+            prefix=".tmp_x12_dash_",
+            suffix=".html",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(html_content)
+        os.replace(tmp_path, abs_out)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return output_path
 
 

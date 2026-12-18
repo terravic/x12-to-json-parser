@@ -160,7 +160,7 @@ All paths below are relative to the project root directory:
 |       |   `-- x12_json_mapping_specs.md            # Field-by-field X12 5010 to JSON mapping reference
 |       `-- scripts/
 |           `-- generate_visual_dashboard.py         # CLI helper for generating HTML dashboards
-|-- tests/                                           # Automated unit and integration test suite (25 tests)
+|-- tests/                                           # Automated unit and integration test suite
 |   |-- run_all_tests.py                             # Test suite runner and summary reporter
 |   |-- test_277_attachment_request.py               # 277 status category and PWK attachment flag tests
 |   |-- test_api_and_manifests.py                    # REST API, SSE stream, manifest, and DESIGN.md tests
@@ -265,7 +265,7 @@ Available HTTP endpoints:
 
 ## 6. Running the Automated Test Suite
 
-Run all 25 unit and integration tests from the project root directory:
+Run the full unit and integration test suite from the project root directory:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 tests/run_all_tests.py
@@ -276,15 +276,15 @@ Expected output summary:
 ======================================================================
 RUNNING X12 HEALTHCARE PARSER & C-CDA TEST SUITE
 ======================================================================
-Ran 25 tests in ...s
+Ran <N> tests in ...s
 
 OK
 
 ======================================================================
 TEST SUITE EXECUTION SUMMARY
 ======================================================================
-Total Tests Executed: 25
-Passed:               25
+Total Tests Executed: <N>
+Passed:               <N>
 Failures:             0
 Errors:               0
 ======================================================================

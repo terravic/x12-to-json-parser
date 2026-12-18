@@ -17,8 +17,9 @@ import urllib.request
 import urllib.error
 from unittest import mock
 
-from x12_parser.api.server import MAX_BODY_BYTES, X12APIRequestHandler, X12HTTPServer, _parse_port
-from x12_parser.ui.dashboard_generator import compute_dataset_telemetry, detect_host_system_theme
+from x12_parser.api.server import MAX_BODY_BYTES, X12APIRequestHandler, X12HTTPServer, _parse_port, main as server_main
+from x12_parser.ui import dashboard_generator
+from x12_parser.ui.dashboard_generator import compute_dataset_telemetry, detect_host_system_theme, save_html_dashboard
 from sample_data import read_sample
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -594,6 +595,121 @@ class TestAPIAndManifests(unittest.TestCase):
         self.assertGreaterEqual(len(links), 5)
         for rel in links:
             self.assertTrue(os.path.exists(os.path.join(skill_dir, rel)), f"Broken SKILL.md link: {rel}")
+
+    def test_http_partial_body_format_overrides_sse_isolation_and_atomic_write(self):
+        raw_270 = read_sample("sample_270_inquiry.x12")
+
+        # 1. Explicit ?format=json and JSON {"format": "json"} override Accept: text/html
+        req_q = urllib.request.Request(
+            f"{self.base_url}/v1/parse/x12?format=json",
+            data=raw_270.encode("utf-8"),
+            headers={"Content-Type": "text/plain", "Accept": "text/html"},
+        )
+        with self.opener.open(req_q, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+            self.assertIsNotNone(resp.headers.get("Content-Length"))
+
+        req_body_fmt = urllib.request.Request(
+            f"{self.base_url}/v1/parse/x12",
+            data=json.dumps({"raw_x12": raw_270, "format": "json"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/html"},
+        )
+        with self.opener.open(req_body_fmt, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+
+        # 2. Invalid field types for source_path / format / dashboard fail closed with 400
+        for bad_payload in (
+            {"raw_x12": raw_270, "source_path": 123},
+            {"raw_x12": raw_270, "format": ["html"]},
+            {"raw_x12": raw_270, "dashboard": "yes"},
+        ):
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/parse/x12",
+                data=json.dumps(bad_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.opener.open(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+
+        # 3. Truncated body (fewer bytes than Content-Length) returns 400
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            raw_req = (
+                f"POST /v1/parse/x12 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Content-Type: text/plain\r\n"
+                f"Content-Length: 500\r\n"
+                f"Connection: close\r\n\r\n"
+                f"ST*270*0001~"
+            ).encode("ascii")
+            sock.sendall(raw_req)
+            sock.shutdown(socket.SHUT_WR)
+            raw_resp = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp += chunk
+        self.assertIn(b" 400 ", raw_resp.partition(b"\r\n\r\n")[0])
+
+        # 4. Conflicting positional port and --port fail closed
+        with self.assertRaises(SystemExit) as ctx_exit:
+            server_main(["8001", "--port", "8002"])
+        self.assertEqual(ctx_exit.exception.code, 2)
+
+        # 5. Per-server SSE isolation: shutting down server2 does not kill server1's SSE client
+        server2 = X12HTTPServer(("127.0.0.1", 0), X12APIRequestHandler)
+        t2 = threading.Thread(target=server2.serve_forever, daemon=True)
+        t2.start()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/v1/events")
+            resp = conn.getresponse()
+            first = b""
+            while b"\n\n" not in first:
+                first += resp.readline()
+            self.assertIn(b"event: status", first)
+            server2.shutdown()
+            server2.server_close()
+            t2.join(timeout=5)
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/parse/x12",
+                data=json.dumps({"raw_x12": raw_270}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with self.opener.open(req, timeout=5) as post_resp:
+                self.assertEqual(post_resp.status, 200)
+            update = b""
+            while b"\n\n" not in update:
+                update += resp.readline()
+            self.assertIn(b"event: parse_update", update)
+        finally:
+            conn.close()
+
+        # 6. Atomic save_html_dashboard leaves no stray temp files
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_html = os.path.join(tmpdir, "atomic_dash.html")
+            save_html_dashboard(None, out_html)
+            self.assertEqual(os.listdir(tmpdir), ["atomic_dash.html"])
+
+        # 7. Sample cache is not poisoned when a transient parse error occurs
+        prev_key = dashboard_generator._SAMPLE_CACHE_KEY
+        prev_data = list(dashboard_generator._SAMPLE_CACHE_DATA)
+        prev_json = list(dashboard_generator._SAMPLE_CACHE_JSON)
+        try:
+            dashboard_generator._SAMPLE_CACHE_KEY = None
+            with mock.patch("x12_parser.engine.base_parser.X12Parser.parse", side_effect=RuntimeError("transient")):
+                ds, _ = dashboard_generator._load_workspace_sample_datasets_with_json()
+                self.assertEqual(ds, [])
+                self.assertIsNone(dashboard_generator._SAMPLE_CACHE_KEY)
+            ds_ok, _ = dashboard_generator._load_workspace_sample_datasets_with_json()
+            self.assertGreaterEqual(len(ds_ok), 7)
+        finally:
+            dashboard_generator._SAMPLE_CACHE_KEY = prev_key
+            dashboard_generator._SAMPLE_CACHE_DATA = prev_data
+            dashboard_generator._SAMPLE_CACHE_JSON = prev_json
 
 
 if __name__ == "__main__":

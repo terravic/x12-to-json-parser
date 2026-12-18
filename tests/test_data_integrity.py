@@ -3,6 +3,7 @@ Data Integrity Tests for 837, 835, 270, 271, and 278 Transactions.
 Verifies exact semantic field mappings, financial amounts, and code resolutions.
 """
 
+import json
 import unittest
 from x12_parser.engine.base_parser import X12Parser
 from sample_data import read_sample
@@ -202,6 +203,34 @@ class TestDataIntegrity(unittest.TestCase):
         tx = X12Parser.parse(x12)["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
         self.assertIsNone(tx["eligibility_benefits"][0]["monetary_amount"])
         self.assertIsNone(tx["eligibility_benefits"][0]["percent"])
+
+    def test_non_finite_numeric_tokens_fail_closed_for_strict_json(self):
+        x12_837 = (
+            "ST*837*0001~CLM*C1*NaN***11:B:1~LX*1~SV1*HC:99214*inf*UN*-inf*11**1~SE*5*0001~"
+        )
+        parsed_837 = X12Parser.parse(x12_837)
+        json.dumps(parsed_837, allow_nan=False)
+        tx_837 = parsed_837["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertEqual(tx_837["claims"][0]["total_claim_charge_amount"], 0.0)
+        self.assertEqual(tx_837["claims"][0]["service_lines"][0]["charge_amount"], 0.0)
+        self.assertEqual(tx_837["claims"][0]["service_lines"][0]["unit_count"], 1.0)
+
+        x12_835 = (
+            "ST*835*0001~BPR*I*Infinity*C*ACH~CLP*C1*1*NaN*inf*-inf~CAS*CO*45*NaN*inf~SE*5*0001~"
+        )
+        parsed_835 = X12Parser.parse(x12_835)
+        json.dumps(parsed_835, allow_nan=False)
+        tx_835 = parsed_835["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertEqual(tx_835["financial_information"]["total_payment_amount"], 0.0)
+        self.assertEqual(tx_835["claims"][0]["total_claim_charge_amount"], 0.0)
+        self.assertIsNone(tx_835["claims"][0]["adjustments"][0]["quantity"])
+
+        x12_271 = "ST*271*0001~NM1*IL*1*DOE*JOHN~EB*C*IND*30*CI**27*NaN*inf~SE*4*0001~"
+        parsed_271 = X12Parser.parse(x12_271)
+        json.dumps(parsed_271, allow_nan=False)
+        tx_271 = parsed_271["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertIsNone(tx_271["eligibility_benefits"][0]["monetary_amount"])
+        self.assertIsNone(tx_271["eligibility_benefits"][0]["percent"])
 
 
 if __name__ == "__main__":

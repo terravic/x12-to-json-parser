@@ -118,11 +118,13 @@ def main():
 
     if args.html_output:
         file_title = os.path.basename(args.input_file) if args.input_file and args.input_file != "-" else "Parsed EDI Transaction"
+        source_path = args.input_file if args.input_file and args.input_file != "-" else "stdin.x12"
         X12Parser.generate_dashboard(
             parsed_data,
             output_path=args.html_output,
             raw_x12=raw_x12,
             title=f"Dashboard - {file_title}",
+            source_path=source_path,
         )
         print(f"Interactive Visual Dashboard successfully generated at: {args.html_output}")
 

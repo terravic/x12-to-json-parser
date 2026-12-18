@@ -3,7 +3,7 @@ X12 835 (Health Care Claim Payment / Electronic Remittance Advice - ERA) Parser.
 """
 
 from typing import Dict, List, Any, Optional
-from ..engine.segment_parser import ParsedSegment, safe_float
+from ..engine.segment_parser import ParsedSegment, as_scalar, safe_float
 from ..engine.dictionary import get_code_description
 from ._common import parse_n3, parse_n4
 
@@ -69,7 +69,7 @@ class Remittance835Parser:
                 }
 
             elif seg_id == "N1":
-                entity_code = fields.get("entity_identifier_code", "")
+                entity_code = as_scalar(fields.get("entity_identifier_code", ""))
                 party_key = _N1_PARTY_KEYS.get(entity_code)
                 if party_key is not None:
                     current_party = {
@@ -92,7 +92,7 @@ class Remittance835Parser:
                 charge_amt = safe_float(fields.get("total_claim_charge_amount"), 0.0)
                 pay_amt = safe_float(fields.get("claim_payment_amount"), 0.0)
                 patient_resp = safe_float(fields.get("patient_responsibility_amount"), 0.0)
-                status_code = fields.get("claim_status_code", "")
+                status_code = as_scalar(fields.get("claim_status_code", ""))
 
                 current_claim = {
                     "patient_control_number": fields.get("claim_submitters_identifier", ""),
@@ -118,7 +118,7 @@ class Remittance835Parser:
                 result["summary"]["total_patient_responsibility"] += patient_resp
 
             elif seg_id == "NM1" and current_claim is not None:
-                entity_key = _CLAIM_ENTITY_KEYS.get(fields.get("entity_identifier_code", ""))
+                entity_key = _CLAIM_ENTITY_KEYS.get(as_scalar(fields.get("entity_identifier_code", "")))
                 if entity_key is not None:
                     current_claim[entity_key] = {
                         "name_last_or_organization": fields.get("name_last_or_organization_name", ""),
@@ -174,12 +174,12 @@ class Remittance835Parser:
     @classmethod
     def _parse_cas_segment(cls, fields: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Parse multiple adjustment reason codes and amounts inside a single CAS segment."""
-        group_code = fields.get("claim_adjustment_group_code", "")
+        group_code = as_scalar(fields.get("claim_adjustment_group_code", ""))
         group_desc = get_code_description("claim_adjustment_group_code", group_code) or group_code
 
         adjustments: List[Dict[str, Any]] = []
         for reason_key, amt_key, qty_key in _CAS_KEY_TRIPLES:
-            reason_code = fields.get(reason_key, "")
+            reason_code = as_scalar(fields.get(reason_key, ""))
             amount_str = fields.get(amt_key, "")
             qty_str = fields.get(qty_key, "")
 

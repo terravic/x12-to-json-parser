@@ -8,8 +8,12 @@ from standard HL7 C-CDA R2.1 / R1.1 XML documents.
 
 import base64
 import binascii
+import re
 import xml.etree.ElementTree as ET
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+
+_DTD_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s+")
 
 _LOINC_ALLERGIES = "48765-2"
 _LOINC_MEDICATIONS = "10160-0"
@@ -64,20 +68,26 @@ class CCDAParser:
     def _prepare_content(self, content: Union[str, bytes]) -> str:
         """Decode base64 or clean raw XML string."""
         # Valid base64 is pure ASCII, so decoding bytes first is lossless for both XML and base64.
-        text = (content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content).strip()
+        raw_text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content
+        text = raw_text.lstrip("\ufeff").strip()
         if not text.startswith("<"):
-            try:
-                decoded = base64.b64decode(text).decode("utf-8", errors="replace")
-                if "<" in decoded and ">" in decoded:
-                    return decoded.strip()
-            except (binascii.Error, ValueError):
-                pass
+            compact = _WHITESPACE_RE.sub("", text)
+            if compact:
+                try:
+                    decoded = base64.b64decode(compact, validate=True).decode("utf-8", errors="replace")
+                    cleaned = decoded.lstrip("\ufeff").strip()
+                    if "<" in cleaned and ">" in cleaned:
+                        return cleaned
+                except (binascii.Error, ValueError):
+                    pass
         return text
 
     def _parse_xml(self) -> ET.Element:
         """Parse XML string into ElementTree."""
         try:
             clean_xml = self.raw_content
+            if _DTD_DECL_RE.search(clean_xml):
+                raise ValueError("XML DOCTYPE/ENTITY declarations are not permitted in C-CDA payloads")
             xml_start = clean_xml.find("<?xml")
             if xml_start == -1:
                 xml_start = clean_xml.find("<ClinicalDocument")
@@ -297,7 +307,7 @@ class CCDAParser:
                     act_status = st.attrib.get("code", "active")
 
             items: List[Dict[str, Any]] = []
-            for obs in self._find_all_descendants_by_tag(entry, "observation"):
+            for obs in self._find_top_level_observations(entry):
                 parsed_obs = self._parse_allergy_observation(obs, act_status)
                 if parsed_obs is not None:
                     items.append(parsed_obs)

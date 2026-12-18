@@ -3,25 +3,25 @@ X12 270 (Eligibility Inquiry) and 271 (Eligibility Response) Transaction Parsers
 """
 
 from typing import Any, Callable, Dict, List, Optional
-from ..engine.segment_parser import ParsedSegment, safe_float
+from ..engine.segment_parser import ParsedSegment, as_scalar, safe_float
 from ..engine.dictionary import get_code_description
 from ._common import parse_bht, parse_dmg, parse_nm1
 
 
 def _parse_eq_segment(fields: Dict[str, Any]) -> Dict[str, Any]:
-    service_type = fields.get("service_type_code", "")
+    service_type = as_scalar(fields.get("service_type_code", ""))
     return {
         "service_type_code": service_type,
         "service_type_description": get_code_description("service_type_code", service_type) or "",
         "procedure": fields.get("composite_medical_procedure_identifier", {}),
-        "coverage_level_code": fields.get("coverage_level_code", ""),
-        "insurance_type_code": fields.get("insurance_type_code", ""),
+        "coverage_level_code": as_scalar(fields.get("coverage_level_code", "")),
+        "insurance_type_code": as_scalar(fields.get("insurance_type_code", "")),
     }
 
 
 def _parse_eb_segment(fields: Dict[str, Any]) -> Dict[str, Any]:
-    eb_code = fields.get("eligibility_or_benefit_information_code", "")
-    srv_code = fields.get("service_type_code", "")
+    eb_code = as_scalar(fields.get("eligibility_or_benefit_information_code", ""))
+    srv_code = as_scalar(fields.get("service_type_code", ""))
     return {
         "eligibility_code": eb_code,
         "eligibility_description": get_code_description("eligibility_or_benefit_information_code", eb_code) or "",
@@ -72,7 +72,7 @@ class EligibilityParser:
                 result["beginning_of_hierarchical_transaction"] = parse_bht(fields)
 
             elif seg_id == "NM1":
-                entity_code = fields.get("entity_identifier_code", "")
+                entity_code = as_scalar(fields.get("entity_identifier_code", ""))
                 entity_info: Dict[str, Any] = parse_nm1(fields)
                 if entity_code == "PR":
                     result["information_source"] = entity_info

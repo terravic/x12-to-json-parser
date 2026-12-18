@@ -8,7 +8,7 @@ hierarchical loop building, and dispatch to specialized transaction parsers.
 import json
 from typing import Callable, Dict, List, Any, Optional, Union
 from .tokenizer import X12Tokenizer
-from .segment_parser import ParsedSegment
+from .segment_parser import ParsedSegment, as_scalar
 from .loop_builder import LoopBuilder
 from ..transaction_parsers.eligibility_270_271 import EligibilityParser
 from ..transaction_parsers.prior_auth_278 import PriorAuthParser
@@ -59,7 +59,8 @@ class X12Parser:
         raw_or_parsed: Union[str, Dict[str, Any]],
         output_path: Optional[str] = None,
         raw_x12: str = "",
-        title: str = "EDI X12 Parsed Transaction Dashboard"
+        title: str = "EDI X12 Parsed Transaction Dashboard",
+        source_path: str = "inline_stream.x12",
     ) -> str:
         """
         Generate an interactive standalone HTML visual dashboard for any X12 raw text or parsed dictionary.
@@ -75,8 +76,19 @@ class X12Parser:
             parsed_data = cls.parse(x12_str)
 
         if output_path:
-            return save_html_dashboard(parsed_data, output_path=output_path, raw_x12=x12_str, title=title)
-        return generate_html_dashboard(parsed_data, raw_x12=x12_str, title=title)
+            return save_html_dashboard(
+                parsed_data,
+                output_path=output_path,
+                raw_x12=x12_str,
+                title=title,
+                source_path=source_path,
+            )
+        return generate_html_dashboard(
+            parsed_data,
+            raw_x12=x12_str,
+            title=title,
+            source_path=source_path,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         """Execute full parsing pipeline and return standardized output schema."""
@@ -122,11 +134,11 @@ class X12Parser:
                 _flush_current_tx()
                 current_group = {
                     "functional_group_header": seg.to_dict(),
-                    "functional_identifier_code": fields.get("functional_identifier_code", ""),
-                    "sender_code": fields.get("application_sender_code", ""),
-                    "receiver_code": fields.get("application_receiver_code", ""),
-                    "group_control_number": fields.get("group_control_number", ""),
-                    "version": fields.get("version_release_industry_identifier_code", ""),
+                    "functional_identifier_code": as_scalar(fields.get("functional_identifier_code", "")),
+                    "sender_code": as_scalar(fields.get("application_sender_code", "")),
+                    "receiver_code": as_scalar(fields.get("application_receiver_code", "")),
+                    "group_control_number": as_scalar(fields.get("group_control_number", "")),
+                    "version": as_scalar(fields.get("version_release_industry_identifier_code", "")),
                     "transaction_sets": [],
                     "functional_group_trailer": {},
                 }
@@ -142,9 +154,9 @@ class X12Parser:
                 # Finalize any previous unclosed transaction before starting a new ST
                 _flush_current_tx()
                 current_tx = {
-                    "transaction_type": fields.get("transaction_set_identifier_code", ""),
-                    "transaction_set_control_number": fields.get("transaction_set_control_number", ""),
-                    "implementation_convention_reference": fields.get("implementation_convention_reference", ""),
+                    "transaction_type": as_scalar(fields.get("transaction_set_identifier_code", "")),
+                    "transaction_set_control_number": as_scalar(fields.get("transaction_set_control_number", "")),
+                    "implementation_convention_reference": as_scalar(fields.get("implementation_convention_reference", "")),
                     "transaction_header": seg.to_dict(),
                     "parsed_transaction": {},
                     "hierarchical_loops": {},

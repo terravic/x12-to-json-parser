@@ -7,7 +7,7 @@ the clinical CCDAParser to produce structured `attached_clinical_data`.
 
 import logging
 from typing import Dict, List, Any
-from ..engine.segment_parser import ParsedSegment
+from ..engine.segment_parser import ParsedSegment, as_scalar
 from ..engine.dictionary import get_code_description
 from ..clinical_parsers.ccda_parser import CCDAParser
 from ._common import parse_dmg, parse_n3, parse_n4, parse_nm1
@@ -58,7 +58,7 @@ class Attachment275Parser:
                 }
 
             elif seg_id == "NM1":
-                role = _ENTITY_ROLES.get(fields.get("entity_identifier_code", ""))
+                role = _ENTITY_ROLES.get(as_scalar(fields.get("entity_identifier_code", "")))
                 if role is not None:
                     result[role] = parse_nm1(fields)
                     current_entity_loop = role
@@ -73,29 +73,29 @@ class Attachment275Parser:
                 result["patient"]["demographics"] = parse_dmg(fields)
 
             elif seg_id == "CAT":
-                type_code = fields.get("attachment_type_code", "")
+                type_code = as_scalar(fields.get("attachment_type_code", ""))
                 result["attachment_metadata"] = {
-                    "attachment_structure_code": fields.get("attachment_structure_code", ""),
+                    "attachment_structure_code": as_scalar(fields.get("attachment_structure_code", "")),
                     "attachment_type_code": type_code,
                     "attachment_type_description": get_code_description("attachment_report_type_code", type_code) or "",
-                    "attachment_control_number": fields.get("attachment_control_number", ""),
+                    "attachment_control_number": as_scalar(fields.get("attachment_control_number", "")),
                 }
 
             elif seg_id == "PID":
                 result["attachment_metadata"]["description"] = (
-                    fields.get("description", "") or fields.get("product_description_code", "")
+                    as_scalar(fields.get("description", "")) or as_scalar(fields.get("product_description_code", ""))
                 )
 
             elif seg_id in ("BDS", "BIN"):
-                len_str = fields.get("binary_data_length", "0")
-                payload_length = int(len_str) if len_str and str(len_str).isdigit() else 0
-                raw_payload = fields.get("binary_data", "")
-                filter_type = fields.get("filter_id_code", "XML") if seg_id == "BDS" else "BIN"
+                len_str = as_scalar(fields.get("binary_data_length", "0"))
+                payload_length = int(len_str) if len_str and len_str.isdigit() else 0
+                raw_payload = as_scalar(fields.get("binary_data", ""))
+                filter_type = as_scalar(fields.get("filter_id_code", "XML")) if seg_id == "BDS" else "BIN"
 
         result["raw_payload_info"] = {
             "format": filter_type or "XML",
-            "length_bytes": payload_length or len(raw_payload),
-            "is_base64": bool(raw_payload) and not raw_payload.lstrip().startswith("<"),
+            "length_bytes": payload_length or len(raw_payload.encode("utf-8")),
+            "is_base64": bool(raw_payload) and not raw_payload.lstrip("\ufeff \t\r\n").startswith("<"),
         }
 
         if raw_payload:

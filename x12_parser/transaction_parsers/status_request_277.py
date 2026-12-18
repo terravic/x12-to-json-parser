@@ -6,7 +6,7 @@ Specifically detects and extracts requested documentation items into a `required
 
 from collections import defaultdict, deque
 from typing import Any, DefaultDict, Deque, Dict, List, Optional
-from ..engine.segment_parser import ParsedSegment, safe_float
+from ..engine.segment_parser import ParsedSegment, as_scalar, safe_float
 from ..engine.dictionary import get_code_description
 from ._common import parse_bht, parse_nm1
 
@@ -66,13 +66,17 @@ class StatusRequest277Parser:
             if seg_id == "BHT":
                 result["beginning_of_hierarchical_transaction"] = parse_bht(fields)
 
+            elif seg_id == "HL":
+                current_claim = None
+
             elif seg_id == "NM1":
-                entity_code = fields.get("entity_identifier_code", "")
+                entity_code = as_scalar(fields.get("entity_identifier_code", ""))
                 entity_info = parse_nm1(fields)
                 result_key = _ENTITY_RESULT_KEYS.get(entity_code)
                 if result_key is not None:
                     result[result_key] = entity_info
                 elif entity_code in ("IL", "QC"):
+                    current_claim = None
                     current_subscriber = {
                         "entity_code": entity_code,
                         "subscriber_name": entity_info,
@@ -82,8 +86,8 @@ class StatusRequest277Parser:
 
             elif seg_id == "TRN" and current_subscriber is not None:
                 current_claim = {
-                    "claim_tracking_number": fields.get("reference_identification_trace_number", ""),
-                    "trace_type": fields.get("trace_type_code", ""),
+                    "claim_tracking_number": as_scalar(fields.get("reference_identification_trace_number", "")),
+                    "trace_type": as_scalar(fields.get("trace_type_code", "")),
                     "status_information": [],
                     "paperwork_requests": [],
                     "references": {},
@@ -92,8 +96,8 @@ class StatusRequest277Parser:
                 result["claim_statuses"].append(current_claim)
 
             elif seg_id == "REF" and current_claim is not None:
-                qual = fields.get("reference_identification_qualifier", "")
-                val = fields.get("reference_identification", "")
+                qual = as_scalar(fields.get("reference_identification_qualifier", ""))
+                val = as_scalar(fields.get("reference_identification", ""))
                 current_claim["references"][qual] = val
                 if qual in ("1K", "EJ", "D9"):
                     current_claim["payer_claim_control_number"] = val
@@ -138,8 +142,8 @@ class StatusRequest277Parser:
         """Flag an STC segment as a clinical documentation request when category is R-series or action is A4."""
         stc1 = stc_info["status_composite"]
         stc_fields = stc1 if isinstance(stc1, dict) else {}
-        cat_code = stc_fields.get("category_code", "")
-        action_code = stc_info["action_code"]
+        cat_code = as_scalar(stc_fields.get("category_code", "")) if isinstance(stc1, dict) else as_scalar(stc1)
+        action_code = as_scalar(stc_info["action_code"])
         if not (cat_code.startswith("R") or action_code == "A4"):
             return
 
@@ -173,15 +177,15 @@ class StatusRequest277Parser:
         unmatched_reqs_by_claim: DefaultDict[str, Deque[Dict[str, Any]]],
     ) -> None:
         """Attach PWK details to the first unmatched STC entry for the claim, or append a new entry."""
-        pwk_type = fields.get("attachment_report_type_code", "")
-        trans_code = fields.get("attachment_transmission_code", "")
+        pwk_type = as_scalar(fields.get("attachment_report_type_code", ""))
+        trans_code = as_scalar(fields.get("attachment_transmission_code", ""))
         pwk_entry = {
             "attachment_report_type_code": pwk_type,
             "attachment_report_type_description": get_code_description("attachment_report_type_code", pwk_type) or "",
             "attachment_transmission_code": trans_code,
             "attachment_transmission_description": get_code_description("attachment_transmission_code", trans_code) or "",
-            "attachment_control_number": fields.get("attachment_control_number", ""),
-            "copies_needed": fields.get("report_copies_needed", "1"),
+            "attachment_control_number": as_scalar(fields.get("attachment_control_number", "")),
+            "copies_needed": as_scalar(fields.get("report_copies_needed", "1")),
         }
         existing_claim_req: Optional[Dict[str, Any]] = None
         if current_claim is not None:
@@ -205,10 +209,10 @@ class StatusRequest277Parser:
     @classmethod
     def _parse_stc_segment(cls, fields: Dict[str, Any]) -> Dict[str, Any]:
         stc1 = fields.get("health_care_claim_status_composite", {})
-        action_code = fields.get("action_code", "")
+        action_code = as_scalar(fields.get("action_code", ""))
         return {
             "status_composite": stc1,
-            "status_effective_date": fields.get("status_information_effective_date", ""),
+            "status_effective_date": as_scalar(fields.get("status_information_effective_date", "")),
             "action_code": action_code,
             "action_description": get_code_description("action_code", action_code) or "",
             "total_submitted_charges": safe_float(fields.get("total_submitted_charges_for_claim"), 0.0),

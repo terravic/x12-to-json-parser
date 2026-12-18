@@ -33,10 +33,10 @@ This guide documents how the standalone interactive HTML5 dashboard (`dashboard.
   - `--text-primary: #ECE8E2`
   - `--text-secondary: #9A9895`
 
-### Segmented Theme Selector
-- `#theme-btn-light` (`data-theme-mode="light"`, label `Light`)
-- `#theme-btn-dark` (`data-theme-mode="dark"`, label `Dark`)
-- `#theme-btn-system` (`data-theme-mode="system"`, label `System`)
+### Segmented Theme Selector (Icon-Only)
+- `#theme-btn-light` (`data-theme-mode="light"`, `aria-label="Light Theme"`, inline sun SVG)
+- `#theme-btn-dark` (`data-theme-mode="dark"`, `aria-label="Dark Theme"`, inline moon SVG)
+- `#theme-btn-system` (`data-theme-mode="system"`, `aria-label="System Theme"`, inline monitor SVG)
 - Tracks OS appearance via `window.matchMedia('(prefers-color-scheme: dark)')` with host backend fallback (`system_theme`) and `localStorage` persistence.
 
 ---

@@ -40,11 +40,13 @@ def main():
     title = args.title or f"Dashboard - {file_label}"
 
     output_html = os.path.normpath(args.output)
+    source_path = args.input_file if args.input_file and args.input_file != "-" else "stdin.x12"
     X12Parser.generate_dashboard(
         parsed_data,
         output_path=output_html,
         raw_x12=raw_x12,
         title=title,
+        source_path=source_path,
     )
 
     if args.json_output:

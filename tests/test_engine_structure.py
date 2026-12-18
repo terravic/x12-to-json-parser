@@ -186,6 +186,45 @@ class TestEngineStructure(unittest.TestCase):
         self.assertEqual(txs[0]["parsed_transaction"]["inquiries"][0]["service_type_code"], "30")
         self.assertEqual(txs[1]["parsed_transaction"]["inquiries"][0]["service_type_code"], "98")
 
+    def test_isa16_scalar_and_unescaped_colon_in_scalar_keys(self):
+        # ISA16 component separator must remain scalar ":" rather than splitting itself into a composite dict
+        parsed_837 = X12Parser.parse(read_sample("sample_837_claim.x12"))
+        self.assertEqual(parsed_837["interchange_header"]["fields"]["component_element_separator"], ":")
+
+        # Unescaped ':' inside scalar lookup keys (ST01, NM101, DTP01, N101, HCR01) must never crash
+        for raw in (
+            "ST*837:1*0001~NM1*85:X*2*CLINIC~DTP*472:1*D8*20260810~SE*4*0001~",
+            "ST*837*0001~HL*1**20:A*1~NM1*85:1*2*CLINIC~CLM*C1*100~DTP*472:A*D8*20260810~PWK*09:1*EL:1~SE*7*0001~",
+            "ST*835*0001~N1*PR:1*PAYER~CLP*C1*1:A*100*80*20~NM1*QC:1*1*DOE*J~CAS*CO:1*45:1*20~SE*6*0001~",
+            "ST*278*0001~HL*1**20:1*1~NM1*PR:1*2*PAYER~UM*SC*I*1~HCR*A1:1*AUTH1~SE*6*0001~",
+            "ST*275*0001~NM1*41:1*2*SUBMITTER~CAT*TI*09:1*CTRL~SE*4*0001~",
+        ):
+            parsed = X12Parser.parse(raw)
+            json.dumps(parsed, allow_nan=False)
+
+    def test_truncated_bds_bin_and_lf_segment_line_numbers(self):
+        # Truncated BDS/BIN without payload delimiter must stop at '~' and preserve SE
+        x12_bds = "ST*275*0001~BDS*XML~SE*3*0001~"
+        tx_bds = X12Parser.parse(x12_bds)["functional_groups"][0]["transaction_sets"][0]
+        self.assertEqual(tx_bds["transaction_trailer"]["segment_id"], "SE")
+
+        x12_bin = "ST*275*0001~BIN*100~SE*3*0001~"
+        tx_bin = X12Parser.parse(x12_bin)["functional_groups"][0]["transaction_sets"][0]
+        self.assertEqual(tx_bin["transaction_trailer"]["segment_id"], "SE")
+
+        # LF-terminated segments must track incrementing line numbers
+        lf_x12 = (
+            "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *260814*1200*^*00501*000000001*0*P*:\n"
+            "GS*HS*SENDER*RECEIVER*20260814*1200*1*X*005010X279A1\n"
+            "ST*270*0001*005010X279A1\n"
+            "EQ*30\n"
+            "SE*3*0001\n"
+            "GE*1*1\n"
+            "IEA*1*000000001\n"
+        )
+        segs = X12Tokenizer(lf_x12).tokenize()
+        self.assertEqual([s.line_number for s in segs], [1, 2, 3, 4, 5, 6, 7])
+
 
 if __name__ == "__main__":
     unittest.main()

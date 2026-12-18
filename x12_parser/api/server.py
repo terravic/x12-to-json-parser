@@ -7,7 +7,9 @@ Server-Sent Events (/v1/events), and standalone dashboard serving.
 
 import argparse
 import json
+import os
 import queue
+import socket
 import sys
 import threading
 import time
@@ -56,13 +58,14 @@ class _ParseRequest(NamedTuple):
 
 
 def _read_cached_file(file_path: Path) -> bytes:
-    """Read a static file with mtime_ns/size cache invalidation."""
-    st = file_path.stat()
-    with _STATIC_FILE_CACHE_LOCK:
-        cached = _STATIC_FILE_CACHE.get(file_path)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2]
-    body = file_path.read_bytes()
+    """Read a static file with fstat-backed mtime_ns/size cache invalidation (no TOCTOU)."""
+    with file_path.open("rb") as f:
+        st = os.fstat(f.fileno())
+        with _STATIC_FILE_CACHE_LOCK:
+            cached = _STATIC_FILE_CACHE.get(file_path)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
+        body = f.read()
     with _STATIC_FILE_CACHE_LOCK:
         _STATIC_FILE_CACHE[file_path] = (st.st_mtime_ns, st.st_size, body)
     return body
@@ -73,24 +76,35 @@ def _format_sse_event(event_name: str, payload: Any) -> bytes:
     return f"event: {event_name}\ndata: {serialized}\n\n".encode("utf-8")
 
 
-def _has_sse_clients() -> bool:
-    with _SSE_CLIENTS_LOCK:
-        return bool(_SSE_CLIENTS)
+def _server_sse_registry(
+    server: Any = None,
+) -> Tuple[threading.Lock, Set["queue.Queue[Optional[bytes]]"]]:
+    if server is not None and hasattr(server, "sse_clients_lock") and hasattr(server, "sse_clients"):
+        return server.sse_clients_lock, server.sse_clients
+    return _SSE_CLIENTS_LOCK, _SSE_CLIENTS
+
+
+def _has_sse_clients(server: Any = None) -> bool:
+    lock, clients = _server_sse_registry(server)
+    with lock:
+        return bool(clients)
 
 
 class X12HTTPServer(ThreadingHTTPServer):
-    """Multi-threaded HTTP server with graceful SSE client teardown on shutdown."""
+    """Multi-threaded HTTP server with per-instance SSE registry and graceful shutdown."""
 
     daemon_threads = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.sse_shutdown = threading.Event()
+        self.sse_clients_lock = threading.Lock()
+        self.sse_clients: Set["queue.Queue[Optional[bytes]]"] = set()
 
     def shutdown(self) -> None:
         self.sse_shutdown.set()
-        with _SSE_CLIENTS_LOCK:
-            for client_queue in _SSE_CLIENTS:
+        with self.sse_clients_lock:
+            for client_queue in self.sse_clients:
                 try:
                     client_queue.put_nowait(None)
                 except queue.Full:
@@ -98,37 +112,47 @@ class X12HTTPServer(ThreadingHTTPServer):
         super().shutdown()
 
 
-def broadcast_sse_event(event_name: str, payload: Any) -> None:
-    """Broadcast a JSON event payload to all connected SSE subscribers."""
-    if not _has_sse_clients():
+def broadcast_sse_event(event_name: str, payload: Any, server: Any = None) -> None:
+    """Broadcast a JSON event payload to all connected SSE subscribers for the target server."""
+    if not _has_sse_clients(server):
         return
     frame = _format_sse_event(event_name, payload)
-    with _SSE_CLIENTS_LOCK:
+    lock, clients = _server_sse_registry(server)
+    with lock:
         stale = []
-        for client_queue in _SSE_CLIENTS:
+        for client_queue in clients:
             try:
                 client_queue.put_nowait(frame)
             except queue.Full:
                 stale.append(client_queue)
-        _SSE_CLIENTS.difference_update(stale)
+        clients.difference_update(stale)
 
 
 class X12APIRequestHandler(BaseHTTPRequestHandler):
     """Handles HTTP requests for X12 parsing API, SSE telemetry, and plugin manifests."""
 
-    def _set_headers(self, status_code: int = 200, content_type: str = "application/json") -> None:
+    timeout = 30
+
+    def _set_headers(
+        self,
+        status_code: int = 200,
+        content_type: str = "application/json",
+        content_length: Optional[int] = None,
+    ) -> None:
         self.send_response(status_code)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        if content_length is not None:
+            self.send_header("Content-Length", str(content_length))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
         self.end_headers()
 
     def do_OPTIONS(self) -> None:
-        self._set_headers(204)
+        self._set_headers(204, content_length=0)
 
     def _send_bytes(self, status_code: int, body: bytes, content_type: str = "application/json") -> None:
-        self._set_headers(status_code, content_type=content_type)
+        self._set_headers(status_code, content_type=content_type, content_length=len(body))
         self.wfile.write(body)
 
     def _send_json(self, status_code: int, payload: Any) -> None:
@@ -137,7 +161,7 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
     def _send_file(self, file_path: Path, content_type: str, not_found_message: str) -> None:
         try:
             body = _read_cached_file(file_path)
-        except FileNotFoundError:
+        except OSError:
             self._send_error_json(404, not_found_message)
             return
         self._send_bytes(200, body, content_type=content_type)
@@ -153,6 +177,7 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         client_queue: Optional["queue.Queue[Optional[bytes]]"] = None
+        sse_lock, sse_clients = _server_sse_registry(self.server)
         shutdown_evt = getattr(self.server, "sse_shutdown", None)
         is_shutting_down = (lambda: shutdown_evt.is_set()) if shutdown_evt is not None else (lambda: False)
         try:
@@ -166,11 +191,11 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
                 return
 
             client_queue = queue.Queue(maxsize=32)
-            with _SSE_CLIENTS_LOCK:
+            with sse_lock:
                 if is_shutting_down():
                     client_queue = None
                     return
-                _SSE_CLIENTS.add(client_queue)
+                sse_clients.add(client_queue)
 
             last_keepalive = time.monotonic()
             while not is_shutting_down():
@@ -194,14 +219,14 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
         finally:
             self.close_connection = True
             if client_queue is not None:
-                with _SSE_CLIENTS_LOCK:
-                    _SSE_CLIENTS.discard(client_queue)
+                with sse_lock:
+                    sse_clients.discard(client_queue)
 
     def _handle_dashboard_get(self) -> None:
         for candidate in _DASHBOARD_CANDIDATES:
             try:
                 body = _read_cached_file(candidate)
-            except FileNotFoundError:
+            except OSError:
                 continue
             self._send_bytes(200, body, content_type="text/html")
             return
@@ -240,7 +265,15 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
         if content_length > MAX_BODY_BYTES:
             self._send_error_json(413, f"Request body exceeds maximum allowed size of {MAX_BODY_BYTES} bytes.")
             return None
-        return self.rfile.read(content_length)
+        try:
+            body = self.rfile.read(content_length)
+        except (socket.timeout, TimeoutError):
+            self._send_error_json(408, "Timed out while reading request body.")
+            return None
+        if len(body) < content_length:
+            self._send_error_json(400, "Incomplete request body: connection closed before Content-Length bytes received.")
+            return None
+        return body
 
     def _decode_parse_request(self, body_bytes: bytes, path: str, query: str) -> Optional[_ParseRequest]:
         content_type = self.headers.get("Content-Type", "").lower()
@@ -254,6 +287,8 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
 
         if query_format == "html" or path in ("/dashboard", "/v1/dashboard/generate"):
             requested_format = "html"
+        elif query_format == "json":
+            requested_format = "json"
         elif "text/html" in accept_header and "application/json" not in accept_header:
             requested_format = "html"
         else:
@@ -272,10 +307,22 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
                 if ctx_val is not None and not isinstance(ctx_val, str):
                     raise ValueError("Field 'context' must be a string.")
                 context = ctx_val or ""
-                if payload.get("source_path"):
-                    source_path = str(payload.get("source_path"))
-                if str(payload.get("format", "")).lower() == "html" or payload.get("dashboard") is True:
+                src_val = payload.get("source_path")
+                if src_val is not None and not isinstance(src_val, str):
+                    raise ValueError("Field 'source_path' must be a string.")
+                if src_val:
+                    source_path = src_val
+                fmt_val = payload.get("format")
+                if fmt_val is not None and not isinstance(fmt_val, str):
+                    raise ValueError("Field 'format' must be a string.")
+                dash_val = payload.get("dashboard")
+                if dash_val is not None and not isinstance(dash_val, bool):
+                    raise ValueError("Field 'dashboard' must be a boolean.")
+                fmt_lower = (fmt_val or "").lower()
+                if fmt_lower == "html" or dash_val is True:
                     requested_format = "html"
+                elif fmt_lower == "json" and path not in ("/dashboard", "/v1/dashboard/generate"):
+                    requested_format = "json"
             else:
                 raw_x12 = body_bytes.decode("utf-8")
         except Exception as e:
@@ -319,7 +366,7 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
             if req.context:
                 parsed_result["request_context"] = req.context
 
-            has_subscribers = _has_sse_clients()
+            has_subscribers = _has_sse_clients(self.server)
             needs_telemetry = has_subscribers or req.include_telemetry
             meta: Optional[Dict[str, Any]] = None
             event_record: Optional[Dict[str, Any]] = None
@@ -339,7 +386,7 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
                         "raw_x12": req.raw_x12,
                     }
                     if has_subscribers:
-                        broadcast_sse_event("parse_update", event_record)
+                        broadcast_sse_event("parse_update", event_record, server=self.server)
 
             if req.requested_format == "html":
                 html_dashboard = generate_html_dashboard(
@@ -354,6 +401,8 @@ class X12APIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, event_record)
             else:
                 self._send_json(200, parsed_result)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except Exception as e:
             self._send_error_json(400, f"X12 parsing error: {e}")
 
@@ -418,6 +467,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="TCP port to listen on (default: 8000)",
     )
     args = parser.parse_args(argv)
+    if args.port is not None and args.positional_port is not None and args.port != args.positional_port:
+        parser.error(f"Conflicting ports specified: positional {args.positional_port} vs --port {args.port}")
     port = args.port if args.port is not None else args.positional_port
     if port is None:
         port = 8000

@@ -7,7 +7,7 @@ based on X12 5010 Implementation Guides.
 """
 
 from typing import List, Dict, Any, Optional
-from .segment_parser import ParsedSegment
+from .segment_parser import ParsedSegment, as_scalar
 
 
 class LoopNode:
@@ -92,10 +92,10 @@ class LoopBuilder:
                 continue
 
             if seg_id == "HL":
-                hl_id = seg.fields.get("hierarchical_id_number", "")
-                parent_id = seg.fields.get("hierarchical_parent_id_number", "")
-                level_code = seg.fields.get("hierarchical_level_code", "")
-                child_code = seg.fields.get("hierarchical_child_code", "")
+                hl_id = as_scalar(seg.fields.get("hierarchical_id_number", ""))
+                parent_id = as_scalar(seg.fields.get("hierarchical_parent_id_number", ""))
+                level_code = as_scalar(seg.fields.get("hierarchical_level_code", ""))
+                child_code = as_scalar(seg.fields.get("hierarchical_child_code", ""))
 
                 current_hl = {
                     "hl_id": hl_id,

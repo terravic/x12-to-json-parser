@@ -5,6 +5,7 @@ Verifies `required_attachments` flagging and correlation.
 
 import unittest
 from x12_parser.engine.base_parser import X12Parser
+from x12_parser.ui.dashboard_generator import compute_dataset_telemetry
 from sample_data import read_sample
 
 
@@ -61,6 +62,33 @@ class Test277AttachmentRequest(unittest.TestCase):
         self.assertEqual(req_attachments[1]["attachment_report_type_code"], "OB")
         self.assertEqual(req_attachments[1]["attachment_control_number"], "CTRL-2")
         self.assertEqual(req_attachments[1]["status_category_code"], "R4")
+
+    def test_277_scalar_stc01_colon_trn02_and_subscriber_isolation(self):
+        # Non-composite STC01 ('R4' without ':') + ':' in TRN02/REF01 + second subscriber without TRN
+        x12 = (
+            "ST*277*0001~"
+            "NM1*IL*1*DOE*JOHN~"
+            "TRN*1*CLM:2026:01~"
+            "REF*1K:A*ICN-1~"
+            "STC*R4*20260814*WQ*750.00*0.00~"
+            "PWK*09*EL***AC*ATT-COLON~"
+            "NM1*IL*1*SMITH*JANE~"
+            "REF*1K*SHOULD-NOT-LEAK~"
+            "SE*9*0001~"
+        )
+        parsed = X12Parser.parse(x12)
+        tx = parsed["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertEqual(len(tx["required_attachments"]), 1)
+        att = tx["required_attachments"][0]
+        self.assertEqual(att["claim_tracking_number"], "CLM:2026:01")
+        self.assertEqual(att["status_category_code"], "R4")
+        self.assertEqual(att["attachment_control_number"], "ATT-COLON")
+        # Second subscriber's REF must not mutate first subscriber's claim
+        self.assertNotIn("1K", tx["subscribers"][0]["claims"][0]["references"])
+
+        # Telemetry must handle scalar string status_composite without AttributeError
+        meta = compute_dataset_telemetry(parsed, raw_x12=x12)
+        self.assertEqual(meta["financials"]["pended_exposure"], 750.0)
 
 
 if __name__ == "__main__":

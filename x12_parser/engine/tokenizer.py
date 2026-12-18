@@ -63,7 +63,7 @@ class X12Tokenizer:
         - Position 104: Component separator (ISA16) (e.g. ':')
         - Position 105: Segment terminator (e.g. '~' or '\n')
         """
-        content_stripped = content.lstrip("\ufeff").strip()
+        content_stripped = content.lstrip("\ufeff \t\r\n")
         if not content_stripped.startswith("ISA") or len(content_stripped) < 4:
             return X12Delimiters()
 
@@ -83,14 +83,18 @@ class X12Tokenizer:
         parts = content_stripped[4:].split(elem_sep, 16)
         comp_sep = ":"
         seg_term = "~"
+        rep_sep = parts[10][0] if len(parts) >= 11 and parts[10] else "^"
         if len(parts) >= 16 and parts[15]:
             comp_sep = parts[15][0]
             if len(parts[15]) > 1:
                 seg_term = parts[15][1]
+                if seg_term == "\r" and len(parts[15]) > 2 and parts[15][2] == "\n":
+                    seg_term = "\r\n"
         return X12Delimiters(
             element_separator=elem_sep,
             component_separator=comp_sep,
             segment_terminator=seg_term,
+            repetition_separator=rep_sep,
         )
 
     def tokenize(self) -> List[RawSegment]:
@@ -127,12 +131,15 @@ class X12Tokenizer:
                 continue
 
             seg_text, i = self._read_until_terminator(raw, i, seg_term)
+            seg_newlines = raw.count("\n", seg_start, i)
             seg_text_clean = seg_text.strip("\r\n ")
             if not seg_text_clean:
+                seg_line += seg_newlines
                 continue
 
             parts = seg_text_clean.split(elem_sep)
             if not parts[0]:
+                seg_line += seg_newlines
                 continue
 
             segments.append(RawSegment(
@@ -140,6 +147,7 @@ class X12Tokenizer:
                 elements=parts[1:],
                 line_number=seg_line,
             ))
+            seg_line += seg_newlines
 
         return segments
 
@@ -158,7 +166,8 @@ class X12Tokenizer:
             return seg_id, elements, next_i
 
         filter_end = raw.find(elem_sep, curr_pos)
-        if filter_end == -1:
+        term_pos = raw.find(seg_term, curr_pos)
+        if filter_end == -1 or (term_pos != -1 and term_pos < filter_end):
             val, next_i = self._read_until_terminator(raw, curr_pos, seg_term)
             return seg_id, [val], next_i
 
@@ -202,7 +211,8 @@ class X12Tokenizer:
         """Parse BDS/BIN byte-length and payload without over-reading multi-byte UTF-8 data."""
         n = len(raw)
         len_end = raw.find(elem_sep, curr_pos)
-        if len_end == -1:
+        term_pos = raw.find(seg_term, curr_pos)
+        if len_end == -1 or (term_pos != -1 and term_pos < len_end):
             val, next_i = self._read_until_terminator(raw, curr_pos, seg_term)
             return [val], next_i
 

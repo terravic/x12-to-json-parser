@@ -5,6 +5,7 @@ Parses raw segments into structured JSON objects with human-readable keys,
 component sub-element handling, and standard value formatting.
 """
 
+import math
 from typing import Dict, List, Any, Optional
 from .tokenizer import RawSegment, X12Delimiters
 from .dictionary import (
@@ -13,18 +14,29 @@ from .dictionary import (
     SEGMENT_ELEMENT_MAP,
 )
 
-_BINARY_ELEMENT_POSITIONS = frozenset({("BDS", 3), ("BIN", 2)})
+_NON_COMPOSITE_POSITIONS = frozenset({("BDS", 3), ("BIN", 2), ("ISA", 16)})
 _PROCEDURE_SEGMENTS = frozenset({"SVC", "SV1", "SV2", "SV3"})
 
 
 def safe_float(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
-    """Parse an EDI numeric element to float, returning default on empty or invalid values."""
-    if value is None or value == "":
+    """Parse an EDI numeric element to a finite float, returning default on empty or invalid values."""
+    if value is None or value == "" or isinstance(value, bool):
         return default
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def as_scalar(value: Any, default: str = "") -> str:
+    """Normalize a parsed element value to a scalar string, unwrapping composite dicts to their raw text."""
+    if value is None:
+        return default
+    if isinstance(value, dict):
+        raw = value.get("raw")
+        return str(raw) if raw is not None else default
+    return str(value)
 
 
 class ParsedSegment:
@@ -68,11 +80,11 @@ class ParsedSegment:
         if not val:
             return ""
 
-        # Do not split embedded BDS03 / BIN02 binary payloads on component separator
-        if (segment_id, pos) in _BINARY_ELEMENT_POSITIONS:
+        # Do not split embedded BDS03 / BIN02 binary payloads or ISA16 itself on component separator
+        if (segment_id.upper(), pos) in _NON_COMPOSITE_POSITIONS:
             return val
 
-        if comp_sep in val:
+        if comp_sep and comp_sep in val:
             return self._parse_composite(segment_id, pos, field_name, val, val.split(comp_sep))
 
         return val

@@ -150,6 +150,53 @@ class TestCCDAExtraction(unittest.TestCase):
         self.assertEqual(problems[0]["code"], "I10")
         self.assertEqual(problems[0]["status"], "Active")
 
+    def test_ccda_rejects_doctype_entity_and_handles_utf8_bom_and_nested_allergies(self):
+        # DTD / ENTITY declarations must fail closed
+        xxe_xml = (
+            '<?xml version="1.0"?>'
+            '<!DOCTYPE ClinicalDocument [<!ENTITY xxe "boom">]>'
+            '<ClinicalDocument><title>&xxe;</title></ClinicalDocument>'
+        )
+        with self.assertRaises(ValueError):
+            CCDAParser(xxe_xml)
+
+        # UTF-8 BOM in raw bytes and multi-line Base64 + nested reaction/severity observation
+        bom_xml = (
+            '\ufeff<?xml version="1.0" encoding="UTF-8"?>'
+            '<ClinicalDocument xmlns="urn:hl7-org:v3">'
+            '<title>37.5°C Note</title>'
+            '<component><structuredBody><component><section>'
+            '<code code="48765-2"/>'
+            '<entry><act><statusCode code="active"/>'
+            '<entryRelationship><observation>'
+            '<participant><participantRole><playingEntity>'
+            '<code code="70618" codeSystemName="RxNorm" displayName="Penicillin G"/>'
+            '</playingEntity></participantRole></participant>'
+            '<entryRelationship><observation>'
+            '<value displayName="Hives"/>'
+            '<entryRelationship><observation><value displayName="Severe"/></observation></entryRelationship>'
+            '</observation></entryRelationship>'
+            '</observation></entryRelationship>'
+            '</act></entry>'
+            '</section></component></structuredBody></component>'
+            '</ClinicalDocument>'
+        )
+        parsed_raw = CCDAParser(bom_xml.encode("utf-8")).parse()
+        self.assertEqual(parsed_raw["document_metadata"]["title"], "37.5°C Note")
+        self.assertEqual(len(parsed_raw["allergies"]), 1)
+        self.assertEqual(parsed_raw["allergies"][0]["substance"], "Penicillin G")
+
+        b64_raw = base64.b64encode(bom_xml.encode("utf-8")).decode("ascii")
+        b64_multiline = "\n".join(b64_raw[i:i + 64] for i in range(0, len(b64_raw), 64))
+        parsed_b64 = CCDAParser(b64_multiline).parse()
+        self.assertEqual(parsed_b64["document_metadata"]["title"], "37.5°C Note")
+
+        # 275 length_bytes uses UTF-8 byte length when BDS02 is 0
+        x12_275 = f"ST*275*0001~BDS*XML*0*{bom_xml}~SE*3*0001~"
+        tx = X12Parser.parse(x12_275)["functional_groups"][0]["transaction_sets"][0]["parsed_transaction"]
+        self.assertEqual(tx["raw_payload_info"]["length_bytes"], len(bom_xml.encode("utf-8")))
+        self.assertFalse(tx["raw_payload_info"]["is_base64"])
+
 
 if __name__ == "__main__":
     unittest.main()
